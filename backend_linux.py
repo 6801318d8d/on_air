@@ -1,4 +1,4 @@
-"""Linux: who uses a microphone or a camera, and how to cut them off.
+"""Linux: who uses a microphone or a camera, and how long the mouse and the keyboard have been idle.
 
 Microphones, when PipeWire carries the sound (pipewire-pulse): the PipeWire clients with an active link
 from a microphone's node (media.class Audio/Source, or Audio/Source/Virtual as EasyEffects' microphone), as
@@ -9,8 +9,7 @@ A program recording straight from a sound card (ALSA), past the sound server: th
 capture device's state and owner in /proc/asound/card*/pcm*c/sub*/status. On PulseAudio, or without
 pw-dump: the recording streams (source-outputs) read with `pactl -f json` (on Fedora in the package
 pulseaudio-utils), without those from a monitor source (recording what the speakers play) and the paused
-(corked) ones; on PulseAudio level meters are told apart only by the volume control's name. pactl also mutes
-the microphones; a program recording straight from a sound card is past that mute, so it is closed instead.
+(corked) ones; on PulseAudio level meters are told apart only by the volume control's name.
 Cameras: the processes holding a /dev/video* device open (from /proc/<pid>/fd), named after
 /sys/class/video4linux/<device>/name, looked for only when inotify reports a device opened or closed (and
 every 30 seconds); devices that capture nothing (codecs, metadata nodes) are skipped, as udev's
@@ -32,6 +31,11 @@ Screen reads in an X11 session: X11 has no broker, any program may read the scre
 RECORD extension copies to us the requests that read pixels (GetImage, MIT-SHM's ShmGetImage, and
 CopyArea from the root window), and X-Resource names the process that sent them (python-xlib).
 Reads through other paths (Composite and OpenGL, as OBS's window capture) are not seen.
+Idle time (no mouse or keyboard input): on GNOME, Mutter's org.gnome.Mutter.IdleMonitor.GetIdletime over
+D-Bus (gdbus); on the other Wayland desktops (KDE Plasma, sway, labwc, river, niri, Hyprland), whose D-Bus
+GetSessionIdleTime is missing or answers NotSupported, the Wayland protocol ext-idle-notify-v1, version 2
+(get_input_idle_notification: only input counts, not the idle inhibitors video calls and browsers hold),
+spoken straight on the compositor's socket; in an X11 session, the MIT-SCREEN-SAVER extension.
 """
 
 import atexit
@@ -58,9 +62,129 @@ _x11 = {}  # X11 session: the control connection, the screen's area, each client
 X11_WINDOW = 2.0  # seconds a program stays listed after its last screen read
 
 
+IDLE_PROBE = 10  # seconds without input before ext-idle-notify reports the seat idle; the idle time counts on from there
+_idle = {"read": None, "since": None, "value": None, "at": -1e9}  # since: monotonic time the seat went idle (Wayland)
+IDLE_NOTE = "starting"  # why idle_seconds() is None, for the settings
+
+
+def idle_seconds():
+    """Seconds without mouse or keyboard input, or None where this desktop cannot tell (IDLE_NOTE says why)."""
+    global IDLE_NOTE
+    read, now = _idle["read"], time.monotonic()
+    if read is None:
+        return None
+    if now - _idle["at"] >= 5:  # gdbus or an X request at most every 5 s: the thresholds are minutes
+        try:
+            _idle["value"], _idle["at"] = read(), now
+        except Exception as e:  # gdbus gone, the X server gone: the question stops, the light goes on
+            IDLE_NOTE, _idle["read"] = f"{type(e).__name__}: {e}", None
+            return None
+    return _idle["value"] + now - _idle["at"]
+
+
+def _mutter_idle():
+    out = subprocess.run(["gdbus", "call", "--session", "--dest", "org.gnome.Mutter.IdleMonitor", "--object-path",
+                          "/org/gnome/Mutter/IdleMonitor/Core", "--method", "org.gnome.Mutter.IdleMonitor.GetIdletime"],
+                         capture_output=True, text=True, timeout=5, check=True).stdout
+    return int(out.split()[1].rstrip(",)")) / 1000  # "(uint64 12345,)", milliseconds
+
+
+def _wl(obj, opcode, *args):
+    """A Wayland message (request or event) whose arguments are 32-bit numbers or strings."""
+    body = b""
+    for a in args:
+        if isinstance(a, str):
+            data = a.encode() + b"\0"
+            body += struct.pack("=I", len(data)) + data + bytes(-len(data) % 4)
+        else:
+            body += struct.pack("=I", a)
+    return struct.pack("=II", obj, (8 + len(body)) << 16 | opcode) + body
+
+
+def _wl_string(payload, at):
+    """The string at this offset of a message's arguments, and the offset after it."""
+    length, = struct.unpack_from("=I", payload, at)
+    return payload[at + 4:at + 3 + length].decode(errors="replace"), at + 4 + (length + 3) // 4 * 4
+
+
+def _wl_events(sock):
+    """(object, opcode, arguments) of each message the compositor sends, until it closes the connection."""
+    buf = b""
+    while True:
+        while len(buf) < 8 or len(buf) < struct.unpack_from("=I", buf, 4)[0] >> 16:
+            if not (chunk := sock.recv(4096)):
+                return
+            buf += chunk
+        obj, word = struct.unpack_from("=II", buf)
+        yield obj, word & 0xFFFF, buf[8:word >> 16]
+        buf = buf[word >> 16:]
+
+
+def _wl_idle_requests(found):
+    """Bind the seat and the idle notifier, and ask to be told of IDLE_PROBE seconds without input; None
+    without version 2. found: interface -> (global name, version), from wl_registry.global."""
+    seat, notifier = found.get("wl_seat"), found.get("ext_idle_notifier_v1")
+    if not seat or not notifier or notifier[1] < 2:
+        return None
+    return (_wl(2, 0, seat[0], "wl_seat", 1, 4) + _wl(2, 0, notifier[0], "ext_idle_notifier_v1", 2, 5)  # bind -> 4, 5
+            + _wl(5, 2, 6, IDLE_PROBE * 1000, 4))  # get_input_idle_notification -> 6, for the seat
+
+
+def _watch_wayland_idle():
+    """Object ids: 1 wl_display, 2 wl_registry, 3 the sync callback, 4 wl_seat, 5 the notifier, 6 the notification."""
+    global IDLE_NOTE
+    try:
+        name = os.environ["WAYLAND_DISPLAY"]
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.connect(name if name.startswith("/") else os.path.join(os.environ["XDG_RUNTIME_DIR"], name))
+            sock.sendall(_wl(1, 1, 2) + _wl(1, 0, 3))  # get_registry, then sync: done once every global is told
+            events, found, requests = _wl_events(sock), {}, None
+            for obj, opcode, args in events:
+                if obj == 1 and opcode == 0:  # wl_display.error: object, code, message
+                    raise OSError(f"Wayland error {struct.unpack_from('=I', args, 4)[0]}: {_wl_string(args, 8)[0]}")
+                if obj == 2 and opcode == 0:  # wl_registry.global: name, interface, version
+                    interface, at = _wl_string(args, 4)
+                    found.setdefault(interface, (struct.unpack_from("=I", args)[0], struct.unpack_from("=I", args, at)[0]))
+                elif obj == 3 and requests is None:
+                    if (requests := _wl_idle_requests(found)) is None:
+                        IDLE_NOTE = "this desktop does not offer the Wayland protocol ext-idle-notify-v1, version 2"
+                        return
+                    sock.sendall(requests)
+                    _idle["read"] = lambda: 0.0 if _idle["since"] is None else time.monotonic() - _idle["since"]
+                elif obj == 6:  # idled, resumed
+                    _idle["since"] = time.monotonic() - IDLE_PROBE if opcode == 0 else None
+            IDLE_NOTE = "the compositor closed the connection"
+    except Exception as e:
+        IDLE_NOTE = f"{type(e).__name__}: {e}"
+    _idle["read"] = None
+
+
+def _start_idle():
+    global IDLE_NOTE
+    env = os.environ.get
+    if "GNOME" in env("XDG_CURRENT_DESKTOP", "").split(":"):
+        _idle["read"] = _mutter_idle
+    elif env("WAYLAND_DISPLAY"):
+        threading.Thread(target=_watch_wayland_idle, daemon=True).start()
+    elif env("DISPLAY"):
+        try:
+            from Xlib import display
+            screen = display.Display()
+        except Exception as e:  # no python-xlib, or no X server
+            IDLE_NOTE = f"{type(e).__name__}: {e}"
+            return
+        if not screen.has_extension("MIT-SCREEN-SAVER"):
+            IDLE_NOTE = "the X server lacks the MIT-SCREEN-SAVER extension"
+            return
+        _idle["read"] = lambda: screen.screen().root.screensaver_query_info().idle / 1000
+    else:
+        IDLE_NOTE = "no graphical session"
+
+
 def start():
-    """In an X11 session, watch the requests that read the screen, in a thread of their own. Off without
-    python-xlib, or when the X server lacks RECORD or X-Resource."""
+    """Start reading the idle time; in an X11 session also watch the requests that read the screen, in a
+    thread of their own. That is off without python-xlib, or when the X server lacks RECORD or X-Resource."""
+    _start_idle()
     env = os.environ.get
     if not (env("XDG_SESSION_TYPE") == "x11" or (env("DISPLAY") and not env("WAYLAND_DISPLAY"))):
         return
@@ -659,22 +783,10 @@ def program(pid):
     return f"PID {pid}"
 
 
-def mute_microphones():
-    """Mute every microphone not muted yet; return their names, for unmute_microphones()."""
-    muted = [s["name"] for s in _microphones(json.loads(_pactl("-f", "json", "list", "sources"))) if not s.get("mute")]
-    for name in muted:
-        _pactl("set-source-mute", name, "1")
-    return muted
-
-
 def unmute_microphones(names):
+    """Unmute the microphones an older version muted when it turned everything off."""
     for name in names:
         subprocess.run(["pactl", "set-source-mute", name, "0"], capture_output=True, timeout=5)  # unplugged meanwhile: nothing to do
-
-
-def bypasses_mute(pid, *where):
-    """Whether the process records straight from a sound card (ALSA), where mute_microphones() does not reach."""
-    return any(p == pid for _, _, p in alsa_streams(*where))
 
 
 def play(path):

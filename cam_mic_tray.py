@@ -8,7 +8,8 @@
 # ]
 # ///
 """Taskbar light for microphone, webcam and screen-sharing use, a CSV log of every session, and an
-optional cut-off after N minutes of continuous use. Windows 11 and Linux (KDE Plasma, GNOME).
+optional question, after some minutes without mouse or keyboard input, that closes the programs if not
+answered. Windows 11 and Linux (KDE Plasma, GNOME).
 
 The light, in the notification area:
   - grey dot: nothing in use;
@@ -20,19 +21,18 @@ The light, in the notification area:
     settings: frame shown or not, its thickness and pulse, the message shown or not, the colours,
     an alarm (off by default) that sounds every N minutes while something is in use, and how long a
     program must keep copying the screen piece by piece (GDI, X11) to count as sharing it (default 3 s);
-  - black OFF: devices cut off; menu "Reconnect microphone, webcam and screen" restores them;
   - magenta "!": the devices cannot be read (see the error log), so a broken light never
     looks like "all off".
-Menu: Settings, Reconnect microphone, webcam and screen, Open log, Quit. A left click opens the settings.
+Menu: Settings, Close the programs using microphone, webcam or screen (as the question's "No"), Open log,
+Quit. A left click opens the settings.
 
-Question and cut-off (settings: off by default; after N minutes, 10 suggested; X seconds, default 30):
-after N minutes of continuous use of the microphone, the webcam or screen sharing, a window on top of the
-others asks "Are you still using them?" with a countdown. "Yes" starts the N minutes again; "No",
-closing the window, or no answer within X seconds turns everything off:
-  - microphone: every microphone is muted (programs keep running and record silence);
-  - webcam and screen sharing: the programs using them are closed, and so is any program that
-    turns them on until "Reconnect".
-"Reconnect" and "Quit" undo the cut, and so does the next start if the light was killed.
+Question (settings: off by default; X minutes without input, 15 offered; Y minutes to answer, default 5;
+Z minutes for "Ask again", default 60): when the mouse and the keyboard have not been used for X minutes
+while the microphone, the webcam or screen sharing is in use, a window on top of the others lists the
+programs and what each uses, and asks whether they are still needed, with a Y-minute countdown. Nothing
+is turned off while it waits. "Yes" does nothing; "Ask again in Z minutes" makes the next question wait Z
+minutes without input instead of X; "No", or no answer before the countdown ends, closes those programs,
+once. Where the desktop cannot tell the idle time (the backend's IDLE_NOTE says why), it never comes.
 
 Files, in %LOCALAPPDATA%\\cam_mic_tray (Windows) or ~/.local/state/cam_mic_tray (Linux):
 cam_mic_log.csv (one row per session, written when it ends), settings.json, errors.log.
@@ -47,6 +47,7 @@ import datetime
 import json
 import math
 import os
+import socket
 import struct
 import sys
 import tempfile
@@ -80,12 +81,12 @@ DIR = (Path(os.environ["LOCALAPPDATA"]) if sys.platform == "win32"
        else Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state")) / "cam_mic_tray"
 LOG, SETTINGS, ERRORS, ALARM = (DIR / "cam_mic_log.csv", DIR / "settings.json", DIR / "errors.log",
                                 DIR / "alarm.wav")
-DEFAULTS = {"ask_after_minutes": None, "answer_seconds": 30,  # minutes: None = never ask, never cut
-            # off by default: closing the program of a video call surprises whoever did not switch it on
+DEFAULTS = {"ask_after_minutes": None,  # minutes without mouse or keyboard input before the question; None = never
+            # off by default: it would close a call listened to for long without touching anything
+            "answer_minutes": 5, "snooze_minutes": 60,  # the question's countdown, and its "Ask again in Z minutes"
             "frame": True, "frame_px": 16, "frame_pulse": True, "frame_colours": COLOURS, "note": True,
             "alarm": False, "alarm_minutes": 5,
-            "screen_read_seconds": 3,  # screen reads (GDI, X11, screencopy) count as sharing once they last this long
-            "cut": {}}  # what "Reconnect" must undo
+            "screen_read_seconds": 3}  # screen reads (GDI, X11, screencopy) count as sharing once they last this long
 SNAPSHOT = {"sessions": frozenset(), "error": None}  # written by poll(), read by the Qt timer
 
 
@@ -225,7 +226,7 @@ def icons():
     p.setPen(Qt.PenStyle.NoPen)
     p.drawEllipse(18, 18, 28, 28)
     p.end()
-    return {"idle": QIcon(idle), "error": square("!", "#ff00ff", "white"), "off": square("OFF", "black", "white"),
+    return {"idle": QIcon(idle), "error": square("!", "#ff00ff", "white"),
             **{(label, phase): QIcon(symbol(label, *colours))
                for label in LABELS.values() for phase, colours in enumerate([("#e00000", "white"), ("#ffd800", "black")])}}
 
@@ -431,14 +432,15 @@ class SettingsDialog(QDialog):
         self.frame, self.pulse, self.note = (Switch(checked=settings[key]) for key in ("frame", "frame_pulse", "note"))
         self.ask = Switch(checked=minutes is not None)
         self.px = QSpinBox(minimum=1, maximum=50, value=settings["frame_px"], suffix=" px")
-        self.minutes = QSpinBox(minimum=1, maximum=24 * 60, value=minutes or 10, suffix=" minutes")  # 10: offered when it is switched on
-        self.seconds = QSpinBox(minimum=5, maximum=600, value=settings["answer_seconds"], suffix=" seconds")
+        self.minutes = QSpinBox(minimum=1, maximum=24 * 60, value=minutes or 15, suffix=" minutes")  # 15: offered when it is switched on
+        self.answer_minutes = QSpinBox(minimum=1, maximum=120, value=settings["answer_minutes"], suffix=" minutes")
+        self.snooze = QSpinBox(minimum=1, maximum=24 * 60, value=settings["snooze_minutes"], suffix=" minutes")
         self.alarm = Switch(checked=settings["alarm"])
         self.alarm.toggled.connect(lambda on: on and backend.play(alarm_sound()))  # let it be heard once
         self.alarm_minutes = QSpinBox(minimum=1, maximum=240, value=settings["alarm_minutes"], suffix=" minutes")
         self.read_seconds = QSpinBox(minimum=0, maximum=60, value=settings["screen_read_seconds"], suffix=" seconds",
                                      specialValueText="First read")
-        for spin in (self.px, self.minutes, self.seconds, self.alarm_minutes, self.read_seconds):
+        for spin in (self.px, self.minutes, self.answer_minutes, self.snooze, self.alarm_minutes, self.read_seconds):
             spin.setMinimumWidth(130)
         self.colours, swatches = {**COLOURS, **settings["frame_colours"]}, QWidget()
         row = QHBoxLayout(swatches)
@@ -466,16 +468,20 @@ class SettingsDialog(QDialog):
         alarm_rows = [self.row(card, "Every", "Counted from when a device comes into use.", self.alarm_minutes,
                                indent=True)]
         layout.addSpacing(12)
-        layout.addWidget(text("Automatic turn-off", 2, bold=True))
+        layout.addWidget(text("When you are away", 2, bold=True))
         card = self.card(layout)
-        self.row(card, "Ask whether I am still using them",
-                 "After a stretch of continuous use of the microphone, the webcam or screen sharing. "
-                 "If you do not answer Yes in time, everything turns off.", self.ask)
-        ask_rows = [self.row(card, "Ask after", "Continuous use before the question.", self.minutes, indent=True),
-                    self.row(card, "Answer within", "Time to answer Yes before everything turns off.", self.seconds, indent=True)]
-        layout.addWidget(text("Turning off mutes every microphone (programs keep running and record silence) and closes "
-                              "the programs that use the webcam or share the screen, and any program that turns them on "
-                              "again, until you choose \"Reconnect microphone, webcam and screen\" in the menu.",
+        self.row(card, "Ask whether I still need them",
+                 "When the mouse and the keyboard have not been used for a while and the microphone, the webcam or "
+                 "screen sharing is in use. Nothing is closed while the question waits for you.", self.ask)
+        ask_rows = [self.row(card, "Ask after", "Minutes without mouse or keyboard input.", self.minutes, indent=True),
+                    self.row(card, "Answer within", "If you answer No, or do not answer in time, the programs are closed.",
+                             self.answer_minutes, indent=True),
+                    self.row(card, "Ask again after", "For the question's \"Ask again\" button: minutes without mouse "
+                             "or keyboard input before the next question, instead of the ones above.", self.snooze, indent=True)]
+        layout.addWidget(text("Closing ends, once, every program using the microphone, the webcam or the screen at that "
+                              "moment." + ("" if backend.idle_seconds() is not None else
+                                           " This desktop does not tell how long the mouse and the keyboard have been "
+                                           f"idle ({backend.IDLE_NOTE}), so the question never comes."),
                               -1, secondary=True))
         layout.addSpacing(12)
         layout.addWidget(text("Detection", 2, bold=True))
@@ -514,7 +520,8 @@ class SettingsDialog(QDialog):
                 switch.toggled.connect(w.setEnabled)
                 w.setEnabled(switch.isChecked())
         for signal in (self.frame.toggled, self.pulse.toggled, self.note.toggled, self.ask.toggled, self.alarm.toggled,
-                       self.px.valueChanged, self.minutes.valueChanged, self.seconds.valueChanged,
+                       self.px.valueChanged, self.minutes.valueChanged, self.answer_minutes.valueChanged,
+                       self.snooze.valueChanged,
                        self.alarm_minutes.valueChanged, self.read_seconds.valueChanged):
             signal.connect(lambda *_: self.changed(self.values()))
         self.setMinimumWidth(640)
@@ -582,36 +589,50 @@ class SettingsDialog(QDialog):
 
     def values(self):
         return {"ask_after_minutes": self.minutes.value() if self.ask.isChecked() else None,
-                "answer_seconds": self.seconds.value(), "frame": self.frame.isChecked(), "frame_px": self.px.value(),
+                "answer_minutes": self.answer_minutes.value(), "snooze_minutes": self.snooze.value(),
+                "frame": self.frame.isChecked(), "frame_px": self.px.value(),
                 "frame_pulse": self.pulse.isChecked(), "frame_colours": self.colours, "note": self.note.isChecked(),
                 "alarm": self.alarm.isChecked(), "alarm_minutes": self.alarm_minutes.value(),
                 "screen_read_seconds": self.read_seconds.value()}
 
 
 class Question(QDialog):
-    """"Are you still using them?", above every window, without taking the keyboard."""
+    """"Do you still need them?", above every window, without taking the keyboard and without a close button:
+    only an answer, or the end of the countdown, ends it."""
 
-    def __init__(self, minutes, answer):
-        super().__init__(None, Qt.WindowType.Dialog | Qt.WindowType.WindowStaysOnTopHint)
+    def __init__(self, minutes, snooze, answer):
+        super().__init__(None, Qt.WindowType.Dialog | Qt.WindowType.WindowStaysOnTopHint
+                         | Qt.WindowType.CustomizeWindowHint | Qt.WindowType.WindowTitleHint)
         self.setWindowTitle(TITLE)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)  # a key typed elsewhere must not answer
         font = self.font()
         font.setPointSize(font.pointSize() + 4)
         self.setFont(font)
-        self.countdown = QLabel()
-        yes, no = QPushButton("Yes, I am using them"), QPushButton("No, turn everything off")
-        for button, said in ((yes, True), (no, False)):
+        self.using, self.countdown = QLabel(), QLabel()
+        layout, row = QVBoxLayout(self), QHBoxLayout()
+        for words, said in (("Yes, I still need them", "yes"), (f"Ask again in {snooze} minutes", "later"),
+                            ("No, close them", "no")):
+            button = QPushButton(words)
             button.setAutoDefault(False)
             button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
             button.clicked.connect(lambda checked=False, said=said: answer(said))
-        self.rejected.connect(lambda: answer(False))  # closed without "Yes"
-        layout, row = QVBoxLayout(self), QHBoxLayout()
-        layout.addWidget(QLabel(f"The microphone, the webcam or screen sharing has been in use for {minutes} minute{'s' if minutes != 1 else ''}.\n"
-                                "Are you still using them?"))
+            row.addWidget(button)
+        layout.addWidget(QLabel(f"No mouse or keyboard input for {minutes} minute{'s' if minutes != 1 else ''}, "
+                                "and these programs are in use:"))
+        layout.addWidget(self.using)
+        layout.addWidget(QLabel("Do you still need them?"))
         layout.addWidget(self.countdown)
-        row.addWidget(yes)
-        row.addWidget(no)
         layout.addLayout(row)
+
+    def show_state(self, using, left):
+        self.using.setText("\n".join(f"    {name}: {', '.join(DEVICES[k] for k in kinds)}" for name, kinds in using))
+        self.countdown.setText(f"If you do not answer, they will be closed in {int(left) // 60}:{int(left) % 60:02d}.")
+
+    def reject(self):  # Esc: not an answer
+        pass
+
+    def closeEvent(self, event):  # a window manager that offers to close it anyway
+        event.ignore()
 
 
 class Light:
@@ -619,9 +640,8 @@ class Light:
         self.app, self.icons, self.frame = app, icons(), Frame()
         self.settings = load_settings()
         self.open = {}       # (kind, device, pid) -> (start, program)
-        self.since = None    # since when microphone or webcam are in use without a break
         self.question, self.deadline = None, None
-        self.closed = set()  # pids closed while the webcam is cut, warned once each
+        self.snooze = None   # minutes without input before the next question, after "Ask again in Z minutes"
         self.next_alarm = None
         self.reads = {}      # screen reads (GDI, X11) -> since when, monotonic
         self.tick, self.shown, self.last_error, self.dialog = 0, None, None, None
@@ -629,7 +649,8 @@ class Light:
         self.tray.setToolTip(TITLE)  # the first tooltip also finds our entry in NotifyIconSettings (Windows)
         menu = QMenu()
         menu.addAction("Settings...", self.show_settings)
-        self.reconnect_action = menu.addAction("Reconnect microphone, webcam and screen", self.reconnect)
+        self.close_action = menu.addAction("Close the programs using microphone, webcam or screen", self.close_programs)
+        self.close_action.setEnabled(False)
         menu.addAction("Open log", open_log)
         menu.addSeparator()
         menu.addAction("Quit", self.quit)
@@ -638,9 +659,10 @@ class Light:
         self.tray.activated.connect(
             lambda reason: reason == QSystemTrayIcon.ActivationReason.Trigger and self.show_settings())
         self.tray.show()
-        if self.settings["cut"]:
-            self.reconnect()  # a cut left by a run that was killed
-        self.reconnect_action.setEnabled(False)
+        if isinstance(muted := self.settings.pop("cut", {}).get("microphone"), list):
+            backend.unmute_microphones(muted)  # an older version's turn-off, left by a run that was killed
+        self.settings.pop("answer_seconds", None)  # an older version's setting
+        save_settings(self.settings)
         self.timer = QTimer(interval=500, timeout=self.step)
         self.timer.start()
 
@@ -659,35 +681,29 @@ class Light:
         current = steady(self.reads, SNAPSHOT["sessions"], time.monotonic(), self.settings["screen_read_seconds"])
         if rows := update(self.open, current, now, backend.program):
             log(rows)
-        kinds, cut, minutes = {kind for kind, _, _ in self.open}, self.settings["cut"], self.settings["ask_after_minutes"]
-        live = kinds - cut.keys()
-        self.since = (self.since or now) if live else None
-        if self.question:
-            if not live:
-                self.answer(True)  # turned off meanwhile: nothing to ask
-            elif (left := (self.deadline - now).total_seconds()) <= 0:
-                self.answer(False)
-            else:
-                self.question.countdown.setText(f"If you do not answer Yes, everything turns off in {left:.0f} seconds.")
-        elif minutes and live and now - self.since >= datetime.timedelta(minutes=minutes):
-            self.ask(minutes, now)
-        if cut.keys() & {"webcam", "screen"} and (notes := self.close_users()):
-            self.tray.showMessage(TITLE, "\n".join(notes) + "\nMenu: Reconnect microphone, webcam and screen.")
-        live = kinds - cut.keys()
+        live = {kind for kind, _, _ in self.open}
         top = next((kind for kind in ("screen", "webcam", "microphone") if kind in live), None)  # one in the tray
         programs = {}
         for (kind, _, _), (_, program) in self.open.items():
-            if kind in live:
-                programs.setdefault(Path(program).name, set()).add(kind)
+            programs.setdefault(Path(program).name, set()).add(kind)
         using = tuple((name, tuple(k for k in DEVICES if k in kinds_)) for name, kinds_ in sorted(programs.items()))
+        minutes = (self.snooze or ask) if (ask := self.settings["ask_after_minutes"]) else None
+        if self.question:
+            if not live:
+                self.answer("yes")  # nothing in use any more: nothing to close
+            elif (left := (self.deadline - now).total_seconds()) <= 0:
+                self.answer("no")
+            else:
+                self.question.show_state(using, left)
+        elif minutes and live and (idle := backend.idle_seconds()) is not None and idle >= minutes * 60:
+            self.ask(minutes, now, using)
         tip = "; ".join(f"{name}: {', '.join(DEVICES[k] for k in kinds_)}" for name, kinds_ in using)
-        if cut:
-            tip = f"Disconnected: {', '.join(DEVICES[k] for k in cut)} (menu: Reconnect)" + ("; " + tip if tip else "")
         if top:
             self.tray.setIcon(self.icons[LABELS[top], self.tick % 2])
-        elif (state := "off" if cut else "idle") != self.shown:
-            self.tray.setIcon(self.icons[state])
-        self.shown = "on" if top else "off" if cut else "idle"
+        elif self.shown != "idle":
+            self.tray.setIcon(self.icons["idle"])
+        self.shown = "on" if top else "idle"
+        self.close_action.setEnabled(bool(live))
         if (tip := tip[:120] or TITLE) != self.tray.toolTip():  # Windows caps tray tooltips at 127 characters
             self.tray.setToolTip(tip)
         s = self.settings
@@ -698,61 +714,38 @@ class Light:
         ring, self.next_alarm = alarm_due(self.next_alarm, bool(top) and s["alarm"], now, s["alarm_minutes"])
         if ring:
             backend.play(alarm_sound())
-        self.reconnect_action.setEnabled(bool(cut))
         if hasattr(backend, "promote") and self.tick <= 120 and self.tick % 10 == 1:
             backend.promote(TITLE)  # during the first minute: Explorer adds its entry a moment after the icon
 
-    def ask(self, minutes, now):
-        self.deadline = now + datetime.timedelta(seconds=self.settings["answer_seconds"])
-        self.question = Question(minutes, self.answer)
-        self.question.countdown.setText(
-            f"If you do not answer Yes, everything turns off in {self.settings['answer_seconds']} seconds.")
+    def ask(self, minutes, now, using):
+        self.snooze = None  # after this question, X minutes again, unless it says otherwise
+        self.deadline = now + datetime.timedelta(minutes=self.settings["answer_minutes"])
+        self.question = Question(minutes, self.settings["snooze_minutes"], self.answer)
+        self.question.show_state(using, (self.deadline - now).total_seconds())
         self.question.show()
         self.question.raise_()
 
-    def answer(self, yes):
+    def answer(self, said):
+        """yes: nothing; later: the next question after Z minutes without input; no: close the programs."""
         question, self.question = self.question, None
-        if question is None:  # already answered: hiding it below would not, but closing it would answer again
+        if question is None:  # already answered
             return
         question.hide()
         question.deleteLater()
-        if yes:
-            self.since = datetime.datetime.now().replace(microsecond=0)  # another N minutes
-        else:
-            self.cut_all()
+        if said == "later":
+            self.snooze = self.settings["snooze_minutes"]
+        elif said == "no":
+            self.close_programs()
 
-    def cut_all(self):
-        cut = self.settings["cut"]
-        if "microphone" not in cut:
-            cut["microphone"] = backend.mute_microphones()
-        cut["webcam"] = cut["screen"] = True  # step() also closes the programs that turn them on later
-        save_settings(self.settings)
-        notes = self.close_users()  # before any message: an unanswered notification can block for 25 s on Linux
-        self.tray.showMessage(TITLE, "Turned off: microphones muted, programs using the webcam or sharing the screen closed.\n"
-                              + "".join(note + "\n" for note in notes)
-                              + "To turn them on again: menu, Reconnect microphone, webcam and screen.")
-
-    def close_users(self):
-        """Close every program that uses a webcam or captures the screen while that device is cut, and those
-        recording past the microphones' mute (straight from the sound card on Linux); one line each."""
-        notes, cut = [], self.settings["cut"]
-        for kind, device, pid in list(self.open):
-            if pid == os.getpid() or pid in self.closed or kind not in cut:
-                continue
-            if kind != "microphone" or pid and backend.bypasses_mute(pid):
-                self.closed.add(pid)
+    def close_programs(self):
+        """Close, once, every program using the microphone, the webcam or the screen, and say which."""
+        notes, done = [], {os.getpid()}
+        for (_, _, pid), (_, program) in list(self.open.items()):
+            if pid not in done:
+                done.add(pid)
                 why = backend.close_program(pid) if pid else "its program is unknown: elevated, or another user's"
-                program = Path(self.open[kind, device, pid][1]).name
-                notes.append(f"{DEVICES[kind]} disconnected: {program} " + (f"not closed ({why})." if why else "closed."))
-        return notes
-
-    def reconnect(self):
-        cut = self.settings["cut"]
-        if isinstance(cut.get("microphone"), list):
-            backend.unmute_microphones(cut["microphone"])
-        self.settings["cut"], self.closed = {}, set()
-        save_settings(self.settings)
-        self.since = None  # the count starts again
+                notes.append(f"{Path(program).name} " + (f"not closed ({why})." if why else "closed."))
+        self.tray.showMessage(TITLE, "\n".join(notes) or "Nothing was in use any more.")
 
     def show_settings(self):
         """Not modal: a question that comes up meanwhile must stay clickable."""
@@ -769,10 +762,8 @@ class Light:
         save_settings(self.settings)
 
     def quit(self):
-        self.answer(True)  # an open question goes away without turning anything off
+        self.answer("yes")  # an open question goes away without closing anything
         log(update(self.open, set(), datetime.datetime.now().replace(microsecond=0), backend.program))
-        if self.settings["cut"]:
-            self.reconnect()
         self.tray.hide()
         self.app.quit()
 
@@ -896,8 +887,6 @@ def selftest():
             Path(asound, "card0", pcm).write_text(text)
         assert backend_linux.alsa_streams(Path(asound), {2192: "arecord", 1224: "pipewire"}.get) \
             == {("microphone", "Loopback PCM", 2192)}
-        assert backend_linux.bypasses_mute(2192, Path(asound), {2192: "arecord", 1224: "pipewire"}.get)  # closed at turn-off
-        assert not backend_linux.bypasses_mute(1224, Path(asound), {2192: "arecord", 1224: "pipewire"}.get)
     mask, area, me = 0x1FFFFF, 1920 * 1080, 0x400000  # X11: client 0x400000 reads; root is 0x1d7
     get = lambda drawable, w, h, order="=": struct.pack(order + "BBHIhhHHI", 73, 2, 5, drawable, 0, 0, w, h, 0xFFFFFFFF)
     shm = lambda drawable, w, h: struct.pack("=BBHIhhHHIB3xII", 130, 4, 8, drawable, 0, 0, w, h, 0xFFFFFFFF, 2, 9, 0)
@@ -938,7 +927,7 @@ def selftest():
     assert alarm_due(t0 + five, False, t1, 5) == (False, None)  # nothing in use, or the alarm off
     with wave.open(str(alarm_sound())) as f:
         assert f.getnframes() == round(1.2 * f.getframerate())
-    custom = {**DEFAULTS, "ask_after_minutes": 25, "frame": False, "frame_px": 12, "frame_pulse": False,
+    custom = {**DEFAULTS, "ask_after_minutes": 25, "answer_minutes": 3, "snooze_minutes": 90, "frame": False, "frame_px": 12, "frame_pulse": False,
               "alarm": True, "alarm_minutes": 3, "screen_read_seconds": 0,
               "frame_colours": {**COLOURS, "CAM": "#00ff00"}, "note": False}
     for settings in (DEFAULTS, custom):  # the settings window gives back what it was given
@@ -947,9 +936,45 @@ def selftest():
     dialog = SettingsDialog(DEFAULTS, seen.append)
     assert not dialog.minutes.parentWidget().isEnabled()  # the question is off by default
     dialog.ask.click()  # a switch saves at once and enables the rows that depend on it
-    assert seen[-1]["ask_after_minutes"] == 10 and dialog.minutes.parentWidget().isEnabled()
+    assert seen[-1]["ask_after_minutes"] == 15 and dialog.minutes.parentWidget().isEnabled()
     dialog.ask.click()
     assert seen[-1]["ask_after_minutes"] is None and not dialog.minutes.parentWidget().isEnabled()
+    light, closed, shown = Light.__new__(Light), [], []  # the question's answers, without a tray or settings file
+    light.settings, light.question, light.snooze = {**DEFAULTS, "ask_after_minutes": 15}, None, None
+    light.tray = type("Tray", (), {"showMessage": lambda self, *words: shown.append(words)})()
+    light.open = {("webcam", "Cam", 4321): (t0, "C:/Apps/Teams.exe"), ("microphone", "Mic", 4321): (t0, "C:/Apps/Teams.exe"),
+                  ("screen", "GDI", os.getpid()): (t0, "python.exe")}
+    using = (("Teams.exe", ("microphone", "webcam")),)
+    close_program, backend.close_program = backend.close_program, lambda pid: closed.append(pid)
+    try:
+        light.ask(15, t0, using)
+        question = light.question
+        assert "Teams.exe: Microphone, Webcam" in question.using.text() and "5:00" in question.countdown.text()
+        question.reject()  # Esc is not an answer
+        assert light.question is question and not closed
+        [later] = [b for b in question.findChildren(QPushButton) if b.text() == "Ask again in 60 minutes"]
+        later.click()
+        assert light.question is None and light.snooze == 60 and not closed  # "Ask again": nothing closed
+        light.ask(60, t0, using)
+        assert light.snooze is None  # one question waits Z minutes, the next ones X again
+        light.answer("no")
+        assert closed == [4321] and "Teams.exe closed." in shown[-1][1]  # once per program, never the light itself
+        light.ask(15, t0, using)
+        light.answer("yes")
+        assert closed == [4321] and light.question is None
+    finally:
+        backend.close_program = close_program
+    a, b = socket.socketpair()  # Wayland: the globals a compositor announces, and the idle request we send
+    with a, b:
+        b.sendall(backend_linux._wl(2, 0, 1, "wl_compositor", 6) + backend_linux._wl(2, 0, 7, "wl_seat", 9)
+                  + backend_linux._wl(2, 0, 12, "ext_idle_notifier_v1", 2))
+        b.shutdown(socket.SHUT_WR)
+        told = [(obj, op, backend_linux._wl_string(args, 4)[0]) for obj, op, args in backend_linux._wl_events(a)]
+    assert told == [(2, 0, "wl_compositor"), (2, 0, "wl_seat"), (2, 0, "ext_idle_notifier_v1")]
+    assert backend_linux._wl_idle_requests({"wl_seat": (7, 9), "ext_idle_notifier_v1": (12, 1)}) is None  # inhibitors count
+    asked = backend_linux._wl_idle_requests({"wl_seat": (7, 9), "ext_idle_notifier_v1": (12, 2)})
+    assert asked.endswith(struct.pack("=5I", 5, 20 << 16 | 2, 6, 10000, 4))  # get_input_idle_notification(6, 10 s, seat 4)
+    assert sys.platform != "win32" or backend.idle_seconds() >= 0
     reader = threading.Thread(target=poll, daemon=True)  # as in the light: a thread of its own
     reader.start()
     time.sleep(2)

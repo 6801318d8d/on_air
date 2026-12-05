@@ -1,4 +1,4 @@
-"""Windows: who uses a microphone or a camera, and how to cut them off.
+"""Windows: who uses a microphone or a camera, and how long the mouse and the keyboard have been idle.
 
 Microphones: the WASAPI audio sessions of every active capture endpoint; a session in the
 Active state is a process recording from that microphone (muted or not).
@@ -25,6 +25,9 @@ Screen sharing, three ways:
     to administrators and to members of the Performance Log Users group; for anyone else GDI
     reads are not seen (WARNING says so). join_perf_log_users() adds the account to the group,
     through Windows' administrator prompt; it counts from the next sign-in.
+
+Idle time: GetLastInputInfo, the last mouse, keyboard or touch input of this session; a program
+keeping the screen awake (SetThreadExecutionState, as video calls do) does not reset it.
 """
 
 import atexit
@@ -111,6 +114,10 @@ assert ctypes.sizeof(OPENADAPTER) == 80 and ctypes.sizeof(DUPL_HEADER) == 24 and
 user32 = ctypes.WinDLL("user32")
 user32.EnumDisplayDevicesW.argtypes = [LPCWSTR, DWORD, POINTER(DISPLAY_DEVICEW), DWORD]
 gdi32 = ctypes.WinDLL("gdi32")
+
+
+class LASTINPUTINFO(ctypes.Structure):
+    _fields_ = [("size", UINT), ("time", DWORD)]
 gdi32.D3DKMTOpenAdapterFromGdiDisplayName.argtypes = [POINTER(OPENADAPTER)]
 gdi32.D3DKMTEscape.argtypes = [POINTER(ESCAPE)]
 gdi32.D3DKMTCloseAdapter.argtypes = [POINTER(UINT)]
@@ -580,25 +587,19 @@ def program(pid):
         kernel32.CloseHandle(h)
 
 
-def mute_microphones():
-    """Mute every microphone not muted yet; return their ids, for unmute_microphones()."""
-    muted = []
-    for dev in AudioUtilities.GetAllDevices(EDataFlow.eCapture.value, DEVICE_STATE.ACTIVE.value):
-        if not dev.EndpointVolume.GetMute():
-            dev.EndpointVolume.SetMute(1, None)
-            muted.append(dev.id)
-    return muted
+def idle_seconds():
+    """Seconds since the last mouse, keyboard or touch input in this session."""
+    info = LASTINPUTINFO(ctypes.sizeof(LASTINPUTINFO))
+    if not user32.GetLastInputInfo(byref(info)):
+        return None
+    return ((kernel32.GetTickCount() - info.time) & 0xFFFFFFFF) / 1000  # both wrap after 49.7 days
 
 
 def unmute_microphones(ids):
+    """Unmute the microphones an older version muted when it turned everything off."""
     for dev in AudioUtilities.GetAllDevices(EDataFlow.eCapture.value, DEVICE_STATE.ACTIVE.value):
         if dev.id in ids:
             dev.EndpointVolume.SetMute(0, None)
-
-
-def bypasses_mute(pid):
-    """Whether the process records where mute_microphones() does not reach: not seen on Windows."""
-    return False
 
 
 def play(path):
