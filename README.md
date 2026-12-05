@@ -26,15 +26,15 @@ script, run with [uv](https://docs.astral.sh/uv/): no installer, no administrato
 - **When you are away** (off by default): a question after some minutes without input, or the
   programs closed when the screensaver starts or the screen locks, below.
 
-Clicks pass through the frame and the message. A left click on the icon opens the settings
-(frame, message, colours, alarm, question, closing, reads on a timer), which apply as you change
-them. The menu has Settings, "Close programs in use", Open log, About (logo, version, license) and
-Quit.
+Clicks pass through the frame and the message. A left click on the icon opens the settings, in
+three tabs: While in use (frame, message, colours, alarm), When you are away (question, closing)
+and Detection (screen reads, reads on a timer). They apply as you change them. The menu has
+Settings, "Close programs in use", Open log, About (logo, version, license) and Quit.
 
 Some of the ways the light sees a device are reads repeated on a timer, not notices from the
-system. The settings' "Reads on a timer" lists them, each with a switch and the pause between two
-reads (the defaults are under [How it works](#how-it-works)). A longer pause spares the processor,
-but a program shows up later; a read switched off finds nothing.
+system. The settings' Detection tab lists them under "Reads on a timer", each with a switch and the
+pause between two reads (the defaults are under [How it works](#how-it-works)). A longer pause
+spares the processor, but a program shows up later; a read switched off finds nothing.
 
 ### When you are away
 

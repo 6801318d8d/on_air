@@ -88,7 +88,7 @@ from PySide6.QtCore import qVersion, QByteArray, QLocale, QLockFile, QPoint, QPo
 from PySide6.QtGui import QColor, QFont, QGuiApplication, QIcon, QImage, QPainter, QPalette, QPen, QPixmap, QPolygon
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (QApplication, QCheckBox, QColorDialog, QComboBox, QDialog, QFrame, QHBoxLayout, QLabel, QMenu,
-                               QPlainTextEdit, QPushButton, QScrollArea, QSpinBox, QDoubleSpinBox, QSystemTrayIcon, QToolButton, QVBoxLayout, QWidget)
+                               QPlainTextEdit, QPushButton, QScrollArea, QSpinBox, QDoubleSpinBox, QSystemTrayIcon, QTabWidget, QToolButton, QVBoxLayout, QWidget)
 
 import backend_linux
 import layer_shell
@@ -512,7 +512,7 @@ class Card(QFrame):
 
 
 class SettingsDialog(QDialog):
-    """Two panels of settings, saved as they change (changed() gets values())."""
+    """The settings in three tabs, saved as they change (changed() gets values())."""
 
     def __init__(self, settings, changed=lambda values: None):
         super().__init__()
@@ -547,11 +547,22 @@ class SettingsDialog(QDialog):
             button.clicked.connect(lambda checked=False, b=button, l=label: self.pick(b, l))
             row.addWidget(button)
 
-        content = QWidget()  # scrolls when the screen is shorter than the window (a laptop at 150%); Close stays
-        layout = QVBoxLayout(content)
-        layout.setContentsMargins(24, 20, 24, 8)
-        layout.setSpacing(8)
-        layout.addWidget(text("While a device is in use", 2, bold=True))
+        self.tabs, pages = QTabWidget(documentMode=True), []
+
+        def page(title):
+            """A tab's page; it scrolls when the screen is shorter than the window (a laptop at 150%)."""
+            content = QWidget()
+            layout = QVBoxLayout(content)
+            layout.setContentsMargins(8, 16, 8, 8)  # with the tabs' own 16: 24 from the window's edge
+            layout.setSpacing(8)
+            scroll = QScrollArea(widgetResizable=True, frameShape=QFrame.Shape.NoFrame,
+                                 horizontalScrollBarPolicy=Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            scroll.setWidget(content)
+            self.tabs.addTab(scroll, title)
+            pages.append(layout)
+            return layout
+
+        layout = page("While in use")
         card = self.card(layout)
         self.row(card, "Frame around every monitor", "A coloured border along the edges of each screen.", self.frame)
         frame_rows = [self.row(card, "Thickness", "", self.px, indent=True),
@@ -561,8 +572,7 @@ class SettingsDialog(QDialog):
         self.row(card, "Alarm", "A short sound every few minutes, as long as something is in use.", self.alarm)
         alarm_rows = [self.row(card, "Every", "Counted from when a device comes into use.", self.alarm_minutes,
                                indent=True)]
-        layout.addSpacing(12)
-        layout.addWidget(text("When you are away", 2, bold=True))
+        layout = page("When you are away")
         card = self.card(layout)
         self.row(card, "Ask whether I still need them",
                  "When the mouse and the keyboard have not been used for a while and the microphone, the webcam or "
@@ -580,8 +590,7 @@ class SettingsDialog(QDialog):
                                            " This desktop does not tell how long the mouse and the keyboard have been "
                                            f"idle ({backend.IDLE_NOTE}), so the question never comes."),
                               -1, secondary=True))
-        layout.addSpacing(12)
-        layout.addWidget(text("Detection", 2, bold=True))
+        layout = page("Detection")
         card = self.card(layout)
         self.row(card, "Screen reads count after",
                  "Programs that copy the screen piece by piece (GDI on Windows, X11 or screencopy on Linux) count as "
@@ -624,18 +633,17 @@ class SettingsDialog(QDialog):
         layout.addWidget(text("Each of these looks again after its own pause; the other ways wait for the system to "
                               "report a change. A longer pause spares the processor, but a program is shown later; "
                               "off, what it finds is not shown at all.", -1, secondary=True))
-        scroll = QScrollArea(widgetResizable=True, frameShape=QFrame.Shape.NoFrame,
-                             horizontalScrollBarPolicy=Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        scroll.setWidget(content)
+        for layout in pages:
+            layout.addStretch(1)  # a shorter tab keeps its rows at the top
         footer, close = QHBoxLayout(), QPushButton("Close", default=True)
-        footer.setContentsMargins(24, 12, 24, 20)
+        footer.setContentsMargins(8, 12, 8, 20)
         close.clicked.connect(self.accept)
         footer.addWidget(text("Changes are saved as you make them.", -1, secondary=True), 1)
         footer.addWidget(close)
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setContentsMargins(16, 12, 16, 0)
         outer.setSpacing(0)
-        outer.addWidget(scroll)
+        outer.addWidget(self.tabs)
         outer.addLayout(footer)
 
         for switch, rows in ((self.frame, frame_rows), (self.ask, ask_rows), (self.alarm, alarm_rows)):
@@ -648,8 +656,9 @@ class SettingsDialog(QDialog):
                        self.alarm_minutes.valueChanged, self.read_seconds.valueChanged):
             signal.connect(lambda *_: self.changed(self.values()))
         self.setMinimumWidth(640)
-        # the wrapped texts' height at the real width (adjustSize() would take a narrower one), within the screen
-        tall = content.heightForWidth(640) + footer.sizeHint().height()
+        # the tallest tab's wrapped texts at the real width (adjustSize() would take a narrower one), within the screen
+        tall = (max(layout.parentWidget().heightForWidth(640 - 32) for layout in pages)
+                + 12 + self.tabs.tabBar().sizeHint().height() + footer.sizeHint().height())
         self.resize(640, min(tall, QGuiApplication.primaryScreen().availableGeometry().height() - 60))
 
     @staticmethod
