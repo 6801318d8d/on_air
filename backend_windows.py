@@ -270,7 +270,7 @@ SCANS = {
                        "about": "The audio sessions of every microphone: how almost every program records."},
     "kernel_streaming": {"name": "Microphones: kernel streaming", "seconds": 2, "on": True,
                          "about": "The handles of every program, for recordings that bypass the audio engine "
-                                  "(WDM-KS, ASIO4ALL): about 0.05 seconds of processor time each."},
+                                  "(WDM-KS, ASIO4ALL): about 0.02 seconds of processor time each."},
     "graphics_capture": {"name": "Screen: Windows.Graphics.Capture", "seconds": 0.5, "on": True,
                          "about": "Whether its service runs: the Snipping Tool, OBS, Chrome's and Edge's sharing."},
     "capture_programs": {"name": "Screen: which program uses Windows.Graphics.Capture", "seconds": 5, "on": True,
@@ -724,6 +724,7 @@ kernel32.DeviceIoControl.argtypes = [HANDLE, DWORD, c_void_p, DWORD, c_void_p, D
 kernel32.CreateEventW.restype = HANDLE
 kernel32.GetOverlappedResult.argtypes = [HANDLE, POINTER(OVERLAPPED), POINTER(DWORD), BOOL]
 kernel32.CancelIoEx.argtypes = [HANDLE, POINTER(OVERLAPPED)]
+kernel32.GetProcessHandleCount.argtypes = [HANDLE, POINTER(DWORD)]
 kernel32.QueryDosDeviceW.argtypes = [LPCWSTR, LPWSTR, DWORD]
 
 
@@ -843,38 +844,45 @@ def _file_type_index():
         return next((kind for value, _, kind in _handles(kernel32.GetCurrentProcess()) if value == mine), None)
 
 
-def _process_ks(pid, devices, known):
-    """The devices on which process pid has a kernel-streaming pin running (KSPROPERTY_CONNECTION_STATE = KSSTATE_RUN)
-    while one of its filter handles on the same device (where that property fails) shows a capture pin open. known:
-    (handle value, access) -> the device of that handle (None: not an audio capture filter's), from the earlier scans
-    of this process, so that only new handles are copied and asked; updated."""
-    running, capturing, seen = set(), set(), {}
-    if process := kernel32.OpenProcess(0x0440, False, pid):  # QUERY_INFORMATION | DUP_HANDLE
-        try:
-            for value, access, _ in _handles(process, _file_type):
-                if (key := (value, access)) in known and known[key] not in devices:
-                    seen[key] = known[key]
-                elif h := _duplicate(process, value):
-                    try:
-                        seen[key] = dev = known[key] if key in known else _ks_device(h)
-                        if dev in devices:
-                            if (state := _ks_number(h, KSPROPERTY(_KS_CONNECTION, 0, 1))) == 3:
-                                running.add(dev)
-                            elif state is None and capture_pin_open(_filter_pins(h)):
-                                capturing.add(dev)
-                    finally:
-                        kernel32.CloseHandle(h)
-        finally:
-            kernel32.CloseHandle(process)
-    known.clear()
-    known.update(seen)
-    return running & capturing
+def _process_ks(pid, devices, known=None):
+    """(the devices on which process pid has a kernel-streaming pin running (KSPROPERTY_CONNECTION_STATE =
+    KSSTATE_RUN) while one of its filter handles on the same device (where that property fails) shows a capture pin
+    open, what to keep for the next scan). known: what the earlier scan kept, (handle count, {(handle value, access):
+    the handle's device, None if not an audio capture filter's}), so that only new handles are copied and asked."""
+    running, capturing = set(), set()
+    if not (process := kernel32.OpenProcess(0x0440, False, pid)):  # QUERY_INFORMATION | DUP_HANDLE
+        return set(), None
+    try:
+        count, (old_count, old) = DWORD(), known or (None, {})
+        if kernel32.GetProcessHandleCount(process, byref(count)) and count.value == old_count:
+            # shortcut: a process whose handle count is the same is taken to hold the same handles, and only those on
+            # audio capture devices are asked again; as many closed as opened between two scans are seen when the
+            # cache is emptied, every 30 s. Reading every table each time cost 0.12-0.2 s of processor per scan
+            keys, seen = [key for key, dev in old.items() if dev in devices], old
+        else:
+            keys, seen = [(value, access) for value, access, _ in _handles(process, _file_type)], {}
+        for key in keys:
+            if key in old and old[key] not in devices:
+                seen[key] = old[key]
+            elif h := _duplicate(process, key[0]):
+                try:
+                    seen[key] = dev = old[key] if key in old else _ks_device(h)
+                    if dev in devices:
+                        if (state := _ks_number(h, KSPROPERTY(_KS_CONNECTION, 0, 1))) == 3:
+                            running.add(dev)
+                        elif state is None and capture_pin_open(_filter_pins(h)):
+                            capturing.add(dev)
+                finally:
+                    kernel32.CloseHandle(h)
+        return running & capturing, (count.value, seen)
+    finally:
+        kernel32.CloseHandle(process)
 
 
 def _ks_scan(now, cache, devices=None):
     """{("microphone", device name, pid)}: the kernel-streaming recordings of the processes this account can read;
-    now["pid"] is the process being read; cache: pid -> its handles' devices (see _process_ks); devices: those of
-    _ks_devices(), read again if not given."""
+    now["pid"] is the process being read; cache: pid -> what _process_ks kept of it; devices: those of _ks_devices(),
+    read again if not given."""
     global _file_type
     if _file_type is None:
         _file_type = _file_type_index()
@@ -885,7 +893,8 @@ def _ks_scan(now, cache, devices=None):
         del cache[pid]
     for pid in alive - {0, os.getpid()} - _ks_hung:
         now["pid"] = pid
-        found |= {("microphone", devices[dev], pid) for dev in _process_ks(pid, devices, cache.setdefault(pid, {}))}
+        recording, cache[pid] = _process_ks(pid, devices, cache.get(pid))
+        found |= {("microphone", devices[dev], pid) for dev in recording}
     return found
 
 
