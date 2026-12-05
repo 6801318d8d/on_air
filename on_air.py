@@ -60,18 +60,37 @@ import traceback
 import wave
 from pathlib import Path
 
-if sys.platform.startswith("linux") and os.environ.get("DISPLAY"):
-    # XWayland: the frame needs absolute positions and stay-on-top, which Wayland gives no window. Forced: sway and
-    # the other tiling desktops set QT_QPA_PLATFORM=wayland for every program, and would tile the frame's windows
+
+def x_answers(display):
+    """Whether an X server listens at this DISPLAY (":N" or ":N.S"; one on another host is taken on trust)."""
+    host, _, number = display.rpartition(":")
+    if host:
+        return True
+    for address in ("\0/tmp/.X11-unix/X", "/tmp/.X11-unix/X"):  # the abstract socket, then the file
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(1)
+            try:
+                s.connect(address + number.split(".")[0])
+                return True
+            except OSError:
+                pass
+    return False
+
+
+if sys.platform.startswith("linux") and os.environ.get("DISPLAY") and x_answers(os.environ["DISPLAY"]):
+    # XWayland: the question floats there (and, on GNOME, which has no layer-shell, the frame's windows can be placed).
+    # Forced: sway and the other tiling desktops set QT_QPA_PLATFORM=wayland for every program. Only when the X server
+    # answers: a DISPLAY left over without one (niri without xwayland-satellite) broke the light's X connection
     os.environ["QT_QPA_PLATFORM"] = "xcb"
 
 from PySide6.QtCore import qVersion, QByteArray, QLockFile, QPoint, QPointF, QRectF, QSize, Qt, QTimer
-from PySide6.QtGui import QColor, QFont, QGuiApplication, QIcon, QPainter, QPalette, QPen, QPixmap, QPolygon
+from PySide6.QtGui import QColor, QFont, QGuiApplication, QIcon, QImage, QPainter, QPalette, QPen, QPixmap, QPolygon
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (QApplication, QCheckBox, QColorDialog, QComboBox, QDialog, QFrame, QHBoxLayout, QLabel, QMenu,
                                QPlainTextEdit, QPushButton, QScrollArea, QSpinBox, QSystemTrayIcon, QToolButton, QVBoxLayout, QWidget)
 
 import backend_linux
+import layer_shell
 
 if sys.platform == "win32":
     import backend_windows as backend
@@ -306,15 +325,48 @@ class Frame:
              | (Qt.WindowType.X11BypassWindowManagerHint if sys.platform.startswith("linux") else Qt.WindowType.Widget))
 
     def __init__(self):
-        self.sides, self.notes, self.key = [], [], None
+        self.sides, self.notes, self.key, self.layer = [], [], None, None
         self.pulse = QTimer(interval=40, timeout=self.fade)
+        if sys.platform.startswith("linux") and os.environ.get("WAYLAND_DISPLAY"):
+            try:  # layer-shell where the compositor offers it: windows would be tiled
+                self.layer, self.offscreen = layer_shell.Client(), QFrame(objectName="note")
+                QHBoxLayout(self.offscreen).setContentsMargins(16, 6, 16, 6)
+            except OSError:  # GNOME: windows, through XWayland
+                pass
+        # on Wayland without layer-shell or an X server, windows cannot be placed: no frame, the tray icon stays
+        self.windows = QGuiApplication.platformName() in ("windows", "xcb")
+
+    def dress(self, w, colour, note, dpr):
+        """The message's frame w in the colour, with the words and icons drawn for this pixel ratio."""
+        ink = "black" if QColor(colour).lightness() > 140 else "white"
+        w.setStyleSheet(f"QFrame#note {{ background-color: {colour}; }}"
+                        f" QLabel {{ color: {ink}; font-size: 16pt; font-weight: bold; }}")
+        w.hide()  # labels added to a visible widget show up later, and adjustSize() would miss them (off-centre)
+        self.fill(w.layout(), note, ink, dpr)
+        w.adjustSize()
+
+    def image(self, colour, note, scale):
+        """The message as layer_shell wants it: (width, height, premultiplied ARGB32 bytes) for this output scale."""
+        self.dress(self.offscreen, colour, note, scale)
+        img = QImage(self.offscreen.size() * scale, QImage.Format.Format_ARGB32_Premultiplied)
+        img.setDevicePixelRatio(scale)
+        img.fill(Qt.GlobalColor.transparent)
+        self.offscreen.render(img)
+        return img.width(), img.height(), bytes(img.constBits())
 
     def show(self, colour, t=16, pulse=False, sides=True, note=None):
         """note: ((program, (kind, ...)), ...), shown as "In use" and each program after its devices' icons."""
         if (colour, t, pulse, sides, note) == self.key:
             return
         self.key, rects = (colour, t, pulse, sides, note), []
-        screens = QGuiApplication.screens() if colour else []  # read each time: monitors come and go
+        if self.layer and self.layer.problem:
+            error(self.layer.problem)
+            self.layer = None
+        if self.layer:
+            images = {s: self.image(colour, note, s) for s in self.layer.scales} if colour and note else {}
+            self.layer.show(QColor(colour).getRgb()[:3] if colour else None, t, pulse, sides, images)
+            return
+        screens = QGuiApplication.screens() if colour and self.windows else []  # read each time: monitors come and go
         for r in (screen.availableGeometry() for screen in screens if sides):  # work area: the taskbar stays visible
             rects += [(r.left(), r.top(), r.width(), t), (r.left(), r.bottom() - t + 1, r.width(), t),
                       (r.left(), r.top(), t, r.height()), (r.right() - t + 1, r.top(), t, r.height())]
@@ -326,12 +378,7 @@ class Frame:
         for w in self.notes[len(screens) if note else 0:]:
             w.hide()
         for w, screen in zip(self.notes, screens if note else []):
-            ink = "black" if QColor(colour).lightness() > 140 else "white"
-            w.setStyleSheet(f"QFrame#note {{ background-color: {colour}; }}"
-                            f" QLabel {{ color: {ink}; font-size: 16pt; font-weight: bold; }}")
-            w.hide()  # labels added to a visible widget show up later, and adjustSize() would miss them (off-centre)
-            self.fill(w.layout(), note, ink, screen.devicePixelRatio())
-            w.adjustSize()
+            self.dress(w, colour, note, screen.devicePixelRatio())
             r = screen.availableGeometry()
             w.move(r.center().x() - w.width() // 2, r.top() + (t if sides else 0) + 8)
             w.show()
@@ -1138,6 +1185,10 @@ def selftest():
     assert backend_linux._wl_idle_requests({"wl_seat": (7, 9), "ext_idle_notifier_v1": (12, 1)}) is None  # inhibitors count
     asked = backend_linux._wl_idle_requests({"wl_seat": (7, 9), "ext_idle_notifier_v1": (12, 2)})
     assert asked.endswith(struct.pack("=5I", 5, 20 << 16 | 2, 6, 10000, 4))  # get_input_idle_notification(6, 10 s, seat 4)
+    top, bottom, left, right = layer_shell.edges(16)  # the frame's layer surfaces: no corner covered twice
+    assert top[:3] == (1 | 4 | 8, 0, 16) and bottom[0] == 2 | 4 | 8 and left[1:] == (16, 0, 16, 0, 16, 0)
+    assert right[0] == 8 | 1 | 2 and layer_shell.pixel((255, 128, 0), 0.5) == bytes([0, 64, 128, 128])  # BGRA, premultiplied
+    assert x_answers("remote:0")  # another host: not checked
     assert sys.platform != "win32" or backend.idle_seconds() >= 0
     reader = threading.Thread(target=poll, daemon=True)  # as in the light: a thread of its own
     reader.start()
