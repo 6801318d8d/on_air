@@ -8,7 +8,10 @@ program, which this account can list and copy: a pin in the RUN state on an audi
 filter's device, while the program's own handle on that filter shows a capture pin open, is a
 recording (programs run as administrator or by another user cannot be read).
 Cameras: Media Foundation's sensor activity monitor (MFCreateSensorActivityMonitor), which
-reports every process streaming from a camera.
+reports every process streaming from a camera. A program reading OBS's virtual camera loads its
+DirectShow filter, which the monitor does not see; the filter keeps OBS's frame queue (the section
+\\BaseNamedObjects\\OBSVirtualCamVideo) open read-only while it streams, and OBS holds it with full
+access, so a read-only handle on it is a program reading the virtual camera.
 
 The registry ConsentStore (CapabilityAccessManager\\ConsentStore\\{microphone,webcam},
 LastUsedTimeStop == 0), read by most tools of this kind, is no longer written since the
@@ -271,6 +274,9 @@ SCANS = {
     "kernel_streaming": {"name": "Microphones: kernel streaming", "seconds": 2, "on": True,
                          "about": "The handles of every program, for recordings that bypass the audio engine "
                                   "(WDM-KS, ASIO4ALL): about 0.02 seconds of processor time each."},
+    "virtual_camera": {"name": "Webcam: OBS's virtual camera", "seconds": 2, "on": True,
+                       "about": "The shared memory of every program, for those reading OBS's virtual camera, which "
+                                "the camera monitor does not see: about 0.01 seconds of processor time each."},
     "graphics_capture": {"name": "Screen: Windows.Graphics.Capture", "seconds": 0.5, "on": True,
                          "about": "Whether its service runs: the Snipping Tool, OBS, Chrome's and Edge's sharing."},
     "capture_programs": {"name": "Screen: which program uses Windows.Graphics.Capture", "seconds": 5, "on": True,
@@ -794,6 +800,11 @@ def _ks_device(h):
     io, info = IO_STATUS_BLOCK(), (ULONG * 2)()
     if ntdll.NtQueryVolumeInformationFile(h, byref(io), info, 8, 4) or info[0] not in (0x1D, 0x22, 0x2F):
         return None  # FileFsDeviceInformation; FILE_DEVICE_SOUND, _UNKNOWN (USB audio), _KS
+    return _object_name(h)
+
+
+def _object_name(h):
+    """The NT name of the object handle h is open on, or None (unnamed, or not readable)."""
     buf = ctypes.create_string_buffer(0x1000)
     if ntdll.NtQueryObject(h, 1, buf, 0x1000, None):  # ObjectNameInformation: a UNICODE_STRING, then its text
         return None
@@ -842,6 +853,72 @@ def _file_type_index():
     with open(__file__, "rb") as f:
         mine = msvcrt.get_osfhandle(f.fileno())
         return next((kind for value, _, kind in _handles(kernel32.GetCurrentProcess()) if value == mine), None)
+
+
+VCAM_QUEUE = "\\BaseNamedObjects\\OBSVirtualCamVideo"  # OBS's virtual camera frames (win-dshow/shared-memory-queue.c)
+_section_type = None  # the ObjectTypeIndex of Section objects in handle tables
+_vcam = {"cache": {}, "emptied": -math.inf}  # what _vcam_scan kept of each process, and when it was last emptied
+kernel32.CreateFileMappingW.restype = HANDLE
+kernel32.CreateFileMappingW.argtypes = [HANDLE, c_void_p, DWORD, DWORD, DWORD, LPCWSTR]
+
+
+def _section_type_index():
+    mine = kernel32.CreateFileMappingW(HANDLE(-1), None, 4, 0, 4096, None)  # an unnamed PAGE_READWRITE section of ours
+    try:
+        return next((kind for value, _, kind in _handles(kernel32.GetCurrentProcess()) if value == mine), None)
+    finally:
+        kernel32.CloseHandle(mine)
+
+
+def _vcam_scan(cache, queue=VCAM_QUEUE):
+    """The pids of the programs reading OBS's virtual camera: those with a read-only handle on the section whose name
+    ends with queue (OBS's own handle has full access). cache: pid -> (handle count, {(handle value, access): whether
+    it is on that section}) of the earlier scans, so that only new handles are copied and named."""
+    global _section_type
+    if _section_type is None:
+        _section_type = _section_type_index()
+    pids, got, found = (DWORD * 8192)(), DWORD(), set()
+    psapi.EnumProcesses(pids, ctypes.sizeof(pids), byref(got))
+    alive = set(pids[:got.value // 4]) - {0, os.getpid()}
+    for pid in cache.keys() - alive:
+        del cache[pid]
+    for pid in alive:
+        if not (process := kernel32.OpenProcess(0x0440, False, pid)):  # QUERY_INFORMATION | DUP_HANDLE
+            continue
+        try:
+            count, (old_count, old) = DWORD(), cache.get(pid, (None, {}))
+            if (kernel32.GetProcessHandleCount(process, byref(count)) and count.value == old_count
+                    and not any(old.values())):
+                continue  # the same handles as before, none on the queue (the shortcut in _vcam_readers)
+            seen = {}
+            for value, access, _ in _handles(process, _section_type):
+                if access != 4:  # SECTION_MAP_READ alone: FILE_MAP_READ, as OBS's filter opens the queue
+                    continue
+                key = (value, access)
+                if key not in old and (h := _duplicate(process, value)):
+                    try:
+                        seen[key] = (_object_name(h) or "").endswith(queue)
+                    finally:
+                        kernel32.CloseHandle(h)
+                else:
+                    seen[key] = old.get(key, False)
+            cache[pid] = count.value, seen
+            if any(seen.values()):
+                found.add(pid)
+        finally:
+            kernel32.CloseHandle(process)
+    return found
+
+
+def _vcam_readers():
+    """{("webcam", "OBS Virtual Camera", pid)}: the programs reading OBS's virtual camera now. Its DirectShow filter
+    runs inside the reading program, so the camera monitor does not see it; it keeps OBS's frame queue open, read
+    only, while it streams, and closes it when the stream or OBS's virtual camera stops."""
+    # shortcut: a program whose handle count stays the same is not read again, so one that opens the queue while
+    # closing as many other handles shows at its next count change, or when the cache is emptied, every 30 s
+    if time.monotonic() - _vcam["emptied"] >= 30:
+        _vcam.update(cache={}, emptied=time.monotonic())
+    return {("webcam", "OBS Virtual Camera", pid) for pid in _vcam_scan(_vcam["cache"])}
 
 
 def _process_ks(pid, devices, known=None):
@@ -954,6 +1031,7 @@ def sessions():
         raise RuntimeError("kernel streaming watch: " + _ks_error)
     out = set(CAMS) | SCREENS | KS | _every("audio_sessions", _audio_sessions)
     out |= _every("desktop_duplication", lambda: {("screen", "Desktop Duplication", pid) for pid in _duplicators()})
+    out |= _every("virtual_camera", _vcam_readers)
     now = time.monotonic()
     out |= {("screen", "GDI", pid) for pid in gdi_readers(GDI_READS, now)}
     out |= {("screen", "GDI window copy", pid) for pid in gdi_readers(COPIES, now)}

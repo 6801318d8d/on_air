@@ -1152,6 +1152,23 @@ def selftest():
         # a filter records when one of its pin factories sends data out (2) to a client (1, 3) with an instance open
         assert backend.capture_pin_open([(1, 1, 1), (2, 3, 1)]) and backend.capture_pin_open([(2, 1, 1)])
         assert not backend.capture_pin_open([(2, 1, 0), (1, 1, 1), (2, 4, 1)])  # none open; data in; a bridge (4)
+        # a virtual camera's queue: the program holding it read-only reads the camera, the one that made it feeds it
+        import subprocess
+        name, child = f"OnAirSelftest{os.getpid()}", (
+            "import ctypes, os, sys; k = ctypes.windll.kernel32; ok = (k.CreateFileMappingW(ctypes.c_void_p(-1), None, "
+            "4, 0, 4096, sys.argv[2]) if sys.argv[1] == 'feed' else k.OpenFileMappingW(4, False, sys.argv[2])); "
+            "print(os.getpid() if ok else 0, flush=True); sys.stdin.read()")  # its own pid (uv's python may be a launcher)
+        children = []
+        try:
+            for role in ("feed", "read"):  # each ends when its input closes
+                children.append(subprocess.Popen([sys.executable, "-c", child, role, name], stdin=subprocess.PIPE,
+                                                 stdout=subprocess.PIPE, text=True))
+            fed, read = (int(p.stdout.readline()) for p in children)
+            assert fed and read and backend._vcam_scan({}, "\\BaseNamedObjects\\" + name) == {read}
+        finally:
+            for p in children:
+                p.stdin.close()
+                p.wait(5)
         import ctypes
 
         def record(event, pid, tid, reason, provider=backend.DXGKRNL):  # an EVENT_RECORD built in memory, and its data
