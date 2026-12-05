@@ -679,6 +679,25 @@ def idle_seconds(fresh=True):  # always read now: one call, no process to start
     return ((kernel32.GetTickCount() - info.time) & 0xFFFFFFFF) / 1000  # both wrap after 49.7 days
 
 
+wtsapi32 = ctypes.WinDLL("wtsapi32")
+wtsapi32.WTSQuerySessionInformationW.argtypes = [HANDLE, DWORD, c_int, POINTER(c_void_p), POINTER(DWORD)]
+wtsapi32.WTSFreeMemory.argtypes = [c_void_p]
+
+
+def away():
+    """What hides the session now: "screensaver" while a screensaver runs, "lock" while the session is locked."""
+    states, running, info, size = set(), BOOL(), c_void_p(), DWORD()
+    if user32.SystemParametersInfoW(0x72, 0, byref(running), 0) and running:  # SPI_GETSCREENSAVERRUNNING
+        states.add("screensaver")
+    if wtsapi32.WTSQuerySessionInformationW(None, 0xFFFFFFFF, 25, byref(info), byref(size)):  # this session's WTSINFOEXW
+        try:  # Level, then (8-byte aligned) SessionId, SessionState, SessionFlags: 0 locked, 1 unlocked
+            if ctypes.c_long.from_address(info.value + 16).value == 0:
+                states.add("lock")
+        finally:
+            wtsapi32.WTSFreeMemory(info)
+    return states
+
+
 def unmute_microphones(ids):
     """Unmute the microphones an older version muted when it turned everything off."""
     for dev in AudioUtilities.GetAllDevices(EDataFlow.eCapture.value, DEVICE_STATE.ACTIVE.value):

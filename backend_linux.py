@@ -90,6 +90,56 @@ def _mutter_idle():
     return int(out.split()[1].rstrip(",)")) / 1000  # "(uint64 12345,)", milliseconds
 
 
+# screen lockers of the desktops without logind's LockedHint (sway, labwc, river, niri, Hyprland...), by /proc comm
+LOCKERS = {"swaylock", "hyprlock", "gtklock", "waylock", "i3lock", "slock", "xsecurelock", "physlock"}
+_away = {"value": set(), "at": -1e9}
+
+
+def away():
+    """What hides the session now: "screensaver" while the desktop's screensaver (GNOME, KDE) or X11's is on, "lock"
+    while the session is locked (logind's LockedHint, set by GNOME and KDE, or one of LOCKERS running). Read at most
+    every 5 s: it takes gdbus and a look at /proc."""
+    if (now := time.monotonic()) - _away["at"] >= 5:
+        _away["value"], _away["at"] = _read_away(), now
+    return _away["value"]
+
+
+def _bus_true(*args):
+    """Whether a gdbus call answers true: "(true,)", or "(<true>,)" for a property; False if it fails."""
+    try:
+        out = subprocess.run(["gdbus", "call", *args], capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return out.strip().strip("(),<>") == "true"
+
+
+def _read_away():
+    states = set()
+    if _bus_true("--system", "--dest", "org.freedesktop.login1", "--object-path", "/org/freedesktop/login1/session/auto",
+                 "--method", "org.freedesktop.DBus.Properties.Get", "org.freedesktop.login1.Session", "LockedHint"):
+        states.add("lock")
+    service, path = (("org.gnome.ScreenSaver", "/org/gnome/ScreenSaver")
+                     if "GNOME" in os.environ.get("XDG_CURRENT_DESKTOP", "").split(":")
+                     else ("org.freedesktop.ScreenSaver", "/org/freedesktop/ScreenSaver"))
+    if _bus_true("--session", "--dest", service, "--object-path", path, "--method", service + ".GetActive"):
+        states.add("screensaver")
+    try:
+        if (x11 := _idle.get("x11")) and x11.screen().root.screensaver_query_info().state == 1:  # ScreenSaverOn
+            states.add("screensaver")
+    except Exception:  # the X server gone: idle_seconds() says so
+        pass
+    uid = os.getuid()
+    for name in os.listdir("/proc"):
+        try:
+            if (name.isdigit() and os.stat(f"/proc/{name}").st_uid == uid
+                    and Path(f"/proc/{name}/comm").read_text().strip() in LOCKERS):
+                states.add("lock")
+                break
+        except OSError:  # gone meanwhile
+            pass
+    return states
+
+
 def _wl(obj, opcode, *args):
     """A Wayland message (request or event) whose arguments are 32-bit numbers or strings."""
     body = b""
@@ -179,6 +229,7 @@ def _start_idle():
             IDLE_NOTE = "the X server lacks the MIT-SCREEN-SAVER extension"
             return
         _idle["read"] = lambda: screen.screen().root.screensaver_query_info().idle / 1000
+        _idle["x11"] = screen  # away() reads the screensaver's state from it too
     else:
         IDLE_NOTE = "no graphical session"
 

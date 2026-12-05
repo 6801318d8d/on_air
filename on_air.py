@@ -31,7 +31,10 @@ while the microphone, the webcam or screen sharing is in use, a window on top of
 programs and what each uses, and asks whether they are still needed, with a Y-minute countdown. Nothing
 is turned off while it waits. "Yes" does nothing; "Ask again in Z minutes" makes the next question wait Z
 minutes without input instead of X; "No", or no answer before the countdown ends, closes those programs,
-once. Where the desktop cannot tell the idle time (the backend's IDLE_NOTE says why), it never comes.
+once. Where the desktop cannot tell the idle time (the backend's IDLE_NOTE says why), it never comes. After a
+close, only a new absence (input, then X minutes without) brings the next question.
+Close without asking (settings: never by default; when the screensaver starts, when the screen locks, or
+either): the programs in use then are closed at once, as by "No" (the backends' away() reads both states).
 
 Files, in %LOCALAPPDATA%\\on_air (Windows) or ~/.local/state/on_air (Linux), moved there from the
 folder cam_mic_tray, the project's name until 2026-12-05, at the first start:
@@ -65,7 +68,7 @@ if sys.platform.startswith("linux") and os.environ.get("DISPLAY"):
 from PySide6.QtCore import qVersion, QByteArray, QLockFile, QPoint, QPointF, QRectF, QSize, Qt, QTimer
 from PySide6.QtGui import QColor, QFont, QGuiApplication, QIcon, QPainter, QPalette, QPen, QPixmap, QPolygon
 from PySide6.QtSvg import QSvgRenderer
-from PySide6.QtWidgets import (QApplication, QCheckBox, QColorDialog, QDialog, QFrame, QHBoxLayout, QLabel, QMenu,
+from PySide6.QtWidgets import (QApplication, QCheckBox, QColorDialog, QComboBox, QDialog, QFrame, QHBoxLayout, QLabel, QMenu,
                                QPlainTextEdit, QPushButton, QScrollArea, QSpinBox, QSystemTrayIcon, QToolButton, QVBoxLayout, QWidget)
 
 import backend_linux
@@ -86,9 +89,12 @@ LOG, SETTINGS, ERRORS, ALARM = (DIR / "on_air_log.csv", DIR / "settings.json", D
 DEFAULTS = {"ask_after_minutes": None,  # minutes without mouse or keyboard input before the question; None = never
             # off by default: it would close a call listened to for long without touching anything
             "answer_minutes": 5, "snooze_minutes": 60,  # the question's countdown, and its "Ask again in Z minutes"
+            "close_when": None,  # one of CLOSE_WHEN: close the programs at once, without asking; None = never
             "frame": True, "frame_px": 16, "frame_pulse": True, "frame_colours": COLOURS, "note": True,
             "alarm": False, "alarm_minutes": 5,
             "screen_read_seconds": 3}  # screen reads (GDI, X11, screencopy) count as sharing once they last this long
+CLOSE_WHEN = {None: "Never", "screensaver": "When the screensaver starts", "lock": "When the screen locks",
+              "both": "When either happens"}  # settings["close_when"], as the settings list them
 SNAPSHOT = {"sessions": frozenset(), "error": None}  # written by poll(), read by the Qt timer
 
 
@@ -462,6 +468,9 @@ class SettingsDialog(QDialog):
         self.minutes = QSpinBox(minimum=1, maximum=24 * 60, value=minutes or 15, suffix=" minutes")  # 15: offered when it is switched on
         self.answer_minutes = QSpinBox(minimum=1, maximum=120, value=settings["answer_minutes"], suffix=" minutes")
         self.snooze = QSpinBox(minimum=1, maximum=24 * 60, value=settings["snooze_minutes"], suffix=" minutes")
+        self.close_when = QComboBox()
+        self.close_when.addItems(CLOSE_WHEN.values())
+        self.close_when.setCurrentIndex(list(CLOSE_WHEN).index(settings["close_when"]))
         self.alarm = Switch(checked=settings["alarm"])
         self.alarm.toggled.connect(lambda on: on and backend.play(alarm_sound()))  # let it be heard once
         self.alarm_minutes = QSpinBox(minimum=1, maximum=240, value=settings["alarm_minutes"], suffix=" minutes")
@@ -505,6 +514,9 @@ class SettingsDialog(QDialog):
                              self.answer_minutes, indent=True),
                     self.row(card, "Ask again after", "For the question's \"Ask again\" button: minutes without mouse "
                              "or keyboard input before the next question, instead of the ones above.", self.snooze, indent=True)]
+        self.row(card, "Close them without asking",
+                 "At once, when the screensaver starts or the screen locks while the microphone, the webcam or screen "
+                 "sharing is in use.", self.close_when)
         layout.addWidget(text("Closing ends, once, every program using the microphone, the webcam or the screen at that "
                               "moment." + ("" if backend.idle_seconds() is not None else
                                            " This desktop does not tell how long the mouse and the keyboard have been "
@@ -548,7 +560,7 @@ class SettingsDialog(QDialog):
                 w.setEnabled(switch.isChecked())
         for signal in (self.frame.toggled, self.pulse.toggled, self.note.toggled, self.ask.toggled, self.alarm.toggled,
                        self.px.valueChanged, self.minutes.valueChanged, self.answer_minutes.valueChanged,
-                       self.snooze.valueChanged,
+                       self.snooze.valueChanged, self.close_when.currentIndexChanged,
                        self.alarm_minutes.valueChanged, self.read_seconds.valueChanged):
             signal.connect(lambda *_: self.changed(self.values()))
         self.setMinimumWidth(640)
@@ -617,6 +629,7 @@ class SettingsDialog(QDialog):
     def values(self):
         return {"ask_after_minutes": self.minutes.value() if self.ask.isChecked() else None,
                 "answer_minutes": self.answer_minutes.value(), "snooze_minutes": self.snooze.value(),
+                "close_when": list(CLOSE_WHEN)[self.close_when.currentIndex()],
                 "frame": self.frame.isChecked(), "frame_px": self.px.value(),
                 "frame_pulse": self.pulse.isChecked(), "frame_colours": self.colours, "note": self.note.isChecked(),
                 "alarm": self.alarm.isChecked(), "alarm_minutes": self.alarm_minutes.value(),
@@ -728,6 +741,7 @@ class Light:
         self.next_alarm = None
         self.reads = {}      # screen reads (GDI, X11) -> since when, monotonic
         self.tick, self.shown, self.last_error, self.dialog, self.about = 0, None, None, None, None
+        self.away, self.closed_at = set(), -math.inf  # screensaver or lock already on; monotonic time of the last close
         self.tray = QSystemTrayIcon(self.icons["idle"])
         self.tray.setToolTip(TITLE)  # the first tooltip also finds our entry in NotifyIconSettings (Windows)
         menu = QMenu()
@@ -772,6 +786,7 @@ class Light:
             programs.setdefault(Path(program).name, set()).add(kind)
         using = tuple((name, tuple(k for k in DEVICES if k in kinds_)) for name, kinds_ in sorted(programs.items()))
         minutes = (self.snooze or ask) if (ask := self.settings["ask_after_minutes"]) else None
+        self.close_if_away(live)
         if self.question:
             if not live:
                 self.answer("yes")  # nothing in use any more: nothing to close
@@ -779,7 +794,8 @@ class Light:
                 self.answer("no")
             else:
                 self.question.show_state(using, left)
-        elif (minutes and live and (backend.idle_seconds() or 0) >= minutes * 60
+        elif (minutes and live and (idle := backend.idle_seconds() or 0) >= minutes * 60
+              and time.monotonic() - idle > self.closed_at  # closed once: only an absence begun since then asks again
               and (backend.idle_seconds(fresh=True) or 0) >= minutes * 60):  # a touch since the last read cancels it
             self.ask(minutes, now, using)
         tip = "; ".join(f"{name}: {', '.join(DEVICES[k] for k in kinds_)}" for name, kinds_ in using)
@@ -823,8 +839,23 @@ class Light:
         elif said == "no":
             self.close_programs()
 
+    def close_if_away(self, live):
+        """Close the programs at once when the screensaver starts or the screen locks, as the settings ask. Each start
+        or lock closes once; one already on when something comes into use counts as starting then."""
+        if not (when := self.settings["close_when"]) or not live:
+            self.away = set()
+            return
+        away = backend.away()
+        if (away - self.away) & ({"screensaver", "lock"} if when == "both" else {when}):
+            if self.question:
+                self.answer("no")  # the question goes, its programs are closed
+            else:
+                self.close_programs()
+        self.away = away
+
     def close_programs(self):
         """Close, once, every program using the microphone, the webcam or the screen, and say which."""
+        self.closed_at = time.monotonic()
         notes, done = [], {os.getpid()}
         for (_, _, pid), (_, program) in list(self.open.items()):
             if pid not in done:
@@ -1037,7 +1068,7 @@ def selftest():
     with wave.open(str(alarm_sound())) as f:
         assert f.getnframes() == round(1.2 * f.getframerate())
     custom = {**DEFAULTS, "ask_after_minutes": 25, "answer_minutes": 3, "snooze_minutes": 90, "frame": False, "frame_px": 12, "frame_pulse": False,
-              "alarm": True, "alarm_minutes": 3, "screen_read_seconds": 0,
+              "alarm": True, "alarm_minutes": 3, "screen_read_seconds": 0, "close_when": "lock",
               "frame_colours": {**COLOURS, "CAM": "#00ff00"}, "note": False}
     for settings in (DEFAULTS, custom):  # the settings window gives back what it was given
         assert {**settings, **SettingsDialog(settings).values()} == settings
@@ -1050,11 +1081,13 @@ def selftest():
     assert seen[-1]["ask_after_minutes"] is None and not dialog.minutes.parentWidget().isEnabled()
     light, closed, shown = Light.__new__(Light), [], []  # the question's answers, without a tray or settings file
     light.settings, light.question, light.snooze = {**DEFAULTS, "ask_after_minutes": 15}, None, None
+    light.away, light.closed_at = set(), -math.inf
     light.tray = type("Tray", (), {"showMessage": lambda self, *words: shown.append(words)})()
     light.open = {("webcam", "Cam", 4321): (t0, "C:/Apps/Teams.exe"), ("microphone", "Mic", 4321): (t0, "C:/Apps/Teams.exe"),
                   ("screen", "GDI", os.getpid()): (t0, "python.exe")}
     using = (("Teams.exe", ("microphone", "webcam")),)
     close_program, backend.close_program = backend.close_program, lambda pid: closed.append(pid)
+    away = backend.away
     try:
         light.ask(15, t0, using)
         question = light.question
@@ -1068,11 +1101,28 @@ def selftest():
         assert light.snooze is None  # one question waits Z minutes, the next ones X again
         light.answer("no")
         assert closed == [4321] and "Teams.exe closed." in shown[-1][1]  # once per program, never the light itself
+        assert light.closed_at > time.monotonic() - 5  # the next question waits for a new absence
         light.ask(15, t0, using)
         light.answer("yes")
         assert closed == [4321] and light.question is None
+        states, backend.away = set(), lambda: set(states)  # the screensaver and the lock, as the backend reports them
+        light.settings["close_when"] = "lock"
+        states.add("screensaver")
+        light.close_if_away({"webcam"})
+        assert closed == [4321]  # the screensaver, but only the lock was asked for
+        states.add("lock")
+        light.ask(15, t0, using)
+        light.close_if_away({"webcam"})
+        assert closed == [4321] * 2 and light.question is None  # locked: closed at once, the question gone
+        light.close_if_away({"webcam"})
+        assert closed == [4321] * 2  # once per lock
+        light.close_if_away(set())  # nothing in use: forgotten, so a program started while locked is closed
+        light.settings["close_when"] = "both"
+        states.discard("lock")
+        light.close_if_away({"webcam"})
+        assert closed == [4321] * 3  # either: the screensaver is on
     finally:
-        backend.close_program = close_program
+        backend.close_program, backend.away = close_program, away
     about = AboutDialog()  # the license's full text comes from the LICENSE file next to the script
     assert about.license_text.toPlainText().startswith("MIT License") and not logo(96).isNull()
     if (svg := Path(__file__).parent / "docs" / "logo.svg").exists():  # the README's logo is the windows' icon

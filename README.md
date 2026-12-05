@@ -23,13 +23,14 @@ script, run with [uv](https://docs.astral.sh/uv/): no installer, no administrato
   devices it uses.
 - **Log**: one row per session in `on_air_log.csv`.
 - **Alarm** (off by default): a short sound every few minutes while something is in use.
-- **Question when you are away** (off by default), below.
+- **When you are away** (off by default): a question after some minutes without input, or the
+  programs closed when the screensaver starts or the screen locks, below.
 
 Clicks pass through the frame and the message. A left click on the icon opens the settings
-(frame, message, colours, alarm, question), which apply as you change them. The menu has
+(frame, message, colours, alarm, question, closing), which apply as you change them. The menu has
 Settings, "Close programs in use", Open log, About (logo, version, license) and Quit.
 
-### Question when you are away
+### When you are away
 
 When the mouse and the keyboard have not been used for X minutes (15 offered) while the
 microphone, the webcam or screen sharing is in use, a window on top of the others lists each
@@ -43,11 +44,21 @@ typed elsewhere cannot answer it.
   instead of X, for a long call you only listen to.
 - **No, close them**, or no answer before the countdown ends: those programs are closed, once.
   The menu entry "Close programs in use" does the same at any
-  moment.
+  moment. After a close, the next question waits for a new absence: the mouse or the keyboard
+  used, then X minutes without.
 
 It is off by default: a call listened to for a long time without touching anything would be
 closed if nobody saw the window. Where the desktop cannot tell how long you have been away, the
 settings say so and the question never comes.
+
+**Close them without asking** (never by default): when the screensaver starts, when the screen
+locks, or when either happens, the programs then using the microphone, the webcam or the screen
+are closed at once, as by "No", and a question already waiting goes away. Each start or lock
+closes once. On Windows the screensaver counts only if one is chosen in Windows' settings. On
+Linux the screensaver is GNOME's or KDE's (on either, it comes on when the screen blanks or
+locks) or X11's, and the lock is the one GNOME and KDE report to logind, or a screen locker
+running (swaylock, hyprlock, gtklock, waylock, i3lock, slock, xsecurelock, physlock); Linux
+checks every 5 seconds.
 
 ## What it sees
 
@@ -177,6 +188,7 @@ In `%LOCALAPPDATA%\on_air` on Windows, in `~/.local/state/on_air` on Linux:
 | webcam | Media Foundation's sensor activity monitor (`MFCreateSensorActivityMonitor`) | <ul><li>processes holding a camera's `/dev/video*` open (`/proc/<pid>/fd`), looked for when inotify reports a device opened or closed, and every 30 seconds</li><li>the clients with an active link from a camera node (`Video/Source`) in PipeWire: Flatpak apps, through the camera portal</li></ul> |
 | screen | <ul><li>**Windows.Graphics.Capture**: the per-user service `CaptureService_<id>` runs while any capture does; the program is the one with a thread started in `GraphicsCapture.dll`</li><li>**Desktop Duplication**: the graphics kernel's list of the processes duplicating each monitor (`D3DKMTEscape`, `D3DKMT_ESCAPE_OUTPUTDUPL_SNAPSHOT`, an idea taken from [ScreenLight](https://github.com/Zephkek/ScreenLight))</li><li>**GDI**: the events of Windows' Win32k provider for each read of the screen, received through a real-time ETW session</li><li>**GDI copies of one window**: the graphics kernel's events (DxgKrnl, event 103) logged by each copy, told apart by the reason that the light's own copy of a hidden window of its own logs when it starts, in the same ETW session</li></ul> | <ul><li>**Wayland, any desktop**: the clients with an active link from a video stream published in PipeWire (`Stream/Output/Video`: the screen casts of KWin, Mutter and the wlroots portal). A program connected through the portal is named by the PID it gives itself or, in a Flatpak sandbox, by its app id. Previews (Plasma's taskbar thumbnails, the share dialog) do not count</li><li>**niri and Hyprland**: their event sockets report wlr-screencopy captures (niri with the program's PID)</li><li>**wlr-screencopy, on the other wlroots desktops**: your processes whose program or libraries carry the interface name `zwlr_screencopy_manager_v1` or `zwlr_export_dmabuf_manager_v1`, apart from the compositor and the portal; a VNC server only while a TCP connection is established</li><li>**X11**: the requests that read the screen (GetImage, ShmGetImage, CopyArea from the root window), copied to the light by the RECORD extension, with their process from X-Resource</li></ul> |
 | time without input | `GetLastInputInfo` | GNOME: Mutter's `org.gnome.Mutter.IdleMonitor.GetIdletime` over D-Bus. Other Wayland desktops: the Wayland protocol ext-idle-notify-v1, version 2, which counts only input and not the idle inhibitors that video calls hold. X11: the MIT-SCREEN-SAVER extension |
+| screensaver and lock | `SystemParametersInfo(SPI_GETSCREENSAVERRUNNING)`; the session's lock flag (`WTSQuerySessionInformation`, `WTSSessionInfoEx`) | <ul><li>**lock**: logind's `LockedHint` of the session over D-Bus (GNOME and KDE set it), or a screen locker among this user's processes (sway and the other wlroots desktops, Hyprland, niri)</li><li>**screensaver**: `org.gnome.ScreenSaver.GetActive` on GNOME, `org.freedesktop.ScreenSaver.GetActive` elsewhere (KDE), and the MIT-SCREEN-SAVER state on X11</li></ul> |
 | closing a program | `TerminateProcess` | SIGTERM |
 
 The devices are read twice a second, in a thread of their own; PipeWire's graph is kept up to
