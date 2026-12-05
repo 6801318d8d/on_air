@@ -44,6 +44,7 @@ keeping the screen awake (SetThreadExecutionState, as video calls do) does not r
 import atexit
 import base64
 import ctypes
+import math
 import msvcrt
 import os
 import signal
@@ -261,6 +262,45 @@ class CameraWatcher(COMObject):
 
 _monitor = None  # (watcher, monitor): kept alive while it must report
 
+# The reads repeated on a timer (the others wait for Windows' notice), as the settings list them: whether each is on,
+# and the seconds between two; the light sets both from its settings. Those made by sessions() cannot be more frequent
+# than the light's own reads, twice a second.
+SCANS = {
+    "audio_sessions": {"name": "Microphones: the audio engine", "seconds": 0.5, "on": True,
+                       "about": "The audio sessions of every microphone: how almost every program records."},
+    "kernel_streaming": {"name": "Microphones: kernel streaming", "seconds": 2, "on": True,
+                         "about": "The handles of every program, for recordings that bypass the audio engine "
+                                  "(WDM-KS, ASIO4ALL): about 0.05 seconds of processor time each."},
+    "graphics_capture": {"name": "Screen: Windows.Graphics.Capture", "seconds": 0.5, "on": True,
+                         "about": "Whether its service runs: the Snipping Tool, OBS, Chrome's and Edge's sharing."},
+    "capture_programs": {"name": "Screen: which program uses Windows.Graphics.Capture", "seconds": 5, "on": True,
+                         "about": "While such a capture runs, the threads of every program: about 2 seconds of "
+                                  "processor time each. Off, the capture shows with an unknown program, which "
+                                  "Close programs in use cannot close."},
+    "desktop_duplication": {"name": "Screen: Desktop Duplication", "seconds": 0.5, "on": True,
+                            "about": "The graphics kernel's list of programs copying a monitor: Firefox's and Teams' "
+                                     "sharing, OBS's display capture."},
+}
+_scanned = {}  # key of SCANS -> (time.monotonic() of its latest read, what it found)
+
+
+def _every(key, read):
+    """read()'s latest result, read again once SCANS[key]'s seconds have passed; empty while that scan is off."""
+    if not SCANS[key]["on"]:
+        _scanned.pop(key, None)
+        return set()
+    at, found = _scanned.get(key, (-math.inf, set()))
+    if (now := time.monotonic()) - at >= SCANS[key]["seconds"]:
+        _scanned[key] = now, (found := read())
+    return found
+
+
+def _pause(key, start):
+    """Sleep until SCANS[key]'s seconds have passed since start (time.monotonic()); a change of the settings counts
+    within half a second."""
+    while SCANS[key]["on"] and (left := start + SCANS[key]["seconds"] - time.monotonic()) > 0:
+        time.sleep(min(left, 0.5))
+
 
 def start():
     """Call once in the thread that will call sessions(): COM, the camera monitor, the screen watches."""
@@ -360,20 +400,27 @@ def _capturers():
 
 
 def _watch_screen():
-    """Thread: the service, twice a second; while it runs, which programs capture (every 5 s: the scan is slow)."""
+    """Thread: whether the service runs; while it does, which programs capture (less often: the scan is slow). Every
+    SCANS["graphics_capture"] and SCANS["capture_programs"] seconds."""
     global SCREENS, _screen_error
-    services, scanned = _capture_services(), 0.0
+    services, scanned = _capture_services(), -math.inf
     while True:
+        start = time.monotonic()
         try:
-            if not _capturing(services):
-                SCREENS, scanned = frozenset(), 0.0
-            elif time.monotonic() - scanned > 5:
+            if not SCANS["graphics_capture"]["on"] or not _capturing(services):
+                SCREENS, scanned = frozenset(), -math.inf
+            elif not SCANS["capture_programs"]["on"]:
+                SCREENS, scanned = frozenset({("screen", "Windows.Graphics.Capture", 0)}), -math.inf
+            elif start - scanned >= SCANS["capture_programs"]["seconds"]:
                 SCREENS = frozenset(("screen", "Windows.Graphics.Capture", pid) for pid in _capturers() or {0})
                 scanned = time.monotonic()
             _screen_error = None
         except Exception:
             _screen_error = traceback.format_exc()
-        time.sleep(0.5)
+        if SCANS["graphics_capture"]["on"]:
+            _pause("graphics_capture", start)
+        else:
+            time.sleep(0.5)
 
 
 def _duplicators():
@@ -636,7 +683,6 @@ def join_perf_log_users(hwnd=None):
 
 
 KS = frozenset()  # {("microphone", device name, pid)}: the kernel-streaming recordings of the latest scan
-KS_SECONDS = 2  # between scans; one takes 0.1-0.3 s
 _ks_error = None
 _ks_hung = set()  # pids whose handles kept a scan waiting: not read again
 _file_type = None  # the ObjectTypeIndex of File objects in handle tables
@@ -844,18 +890,21 @@ def _ks_scan(now, cache, devices=None):
 
 
 def _watch_ks():
-    """Thread: the kernel-streaming recordings, every KS_SECONDS. A query on a synchronous handle waits as long as the
-    program's own I/O on it (a pipe being read), so each scan runs in a thread of its own: one that has not ended in
-    5 s is left waiting, and the program it was reading is not read again."""
+    """Thread: the kernel-streaming recordings, every SCANS["kernel_streaming"] seconds. A query on a synchronous
+    handle waits as long as the program's own I/O on it (a pipe being read), so each scan runs in a thread of its own:
+    one that has not ended in 5 s is left waiting, and the program it was reading is not read again."""
     global KS, _ks_error
-    cache, scans = {}, 0
+    emptied = -math.inf
     while True:
+        if not SCANS["kernel_streaming"]["on"]:
+            KS, _ks_error = frozenset(), None
+            time.sleep(0.5)
+            continue
         # shortcut: a handle closed and its value reused with the same access between two scans keeps the old
         # handle's device, and a sound card plugged in is not seen, until the cache is emptied and the devices read
-        # again, every 15 scans (30 s by default); ask every handle and device each time if it matters
-        if scans % 15 == 0:
-            cache, devices = {}, {}
-        scans += 1
+        # again, every 30 s; ask every handle and device each time if it matters
+        if (start := time.monotonic()) - emptied >= 30:
+            cache, devices, emptied = {}, {}, start
         result, now = [], {"pid": None}
 
         def scan(cache=cache, devices=devices):
@@ -876,7 +925,7 @@ def _watch_ks():
             _ks_error = result[0]
         else:
             KS, _ks_error = frozenset(result[0]), None
-        time.sleep(KS_SECONDS)
+        _pause("kernel_streaming", start)
 
 
 _mic_names = {}  # endpoint id -> friendly name
@@ -894,10 +943,17 @@ def sessions():
         raise RuntimeError("screen capture watch: " + _screen_error)
     if _ks_error:
         raise RuntimeError("kernel streaming watch: " + _ks_error)
-    out = set(CAMS) | SCREENS | KS | {("screen", "Desktop Duplication", pid) for pid in _duplicators()}
+    out = set(CAMS) | SCREENS | KS | _every("audio_sessions", _audio_sessions)
+    out |= _every("desktop_duplication", lambda: {("screen", "Desktop Duplication", pid) for pid in _duplicators()})
     now = time.monotonic()
     out |= {("screen", "GDI", pid) for pid in gdi_readers(GDI_READS, now)}
     out |= {("screen", "GDI window copy", pid) for pid in gdi_readers(COPIES, now)}
+    return out
+
+
+def _audio_sessions():
+    """{("microphone", device name, pid)}: the Active audio sessions of every capture endpoint."""
+    out = set()
     for dev in _capture_endpoints():
         dev_id = dev.GetId()
         if dev_id not in _mic_names:

@@ -400,7 +400,6 @@ def cam_streams(skip=()):
 
 
 _cams = {"watch": None, "stale": True, "at": 0.0, "skip": None, "found": set(), "unwatched": set()}
-CAM_RESCAN = 30  # seconds: a whole look now and then, for what inotify cannot tell (a device handed to another process)
 
 
 def _watch_cameras():
@@ -444,13 +443,17 @@ def _watch_cameras():
 
 
 def _cameras(skip):
-    """cam_streams(skip), scanned again only after inotify saw a camera change, or every CAM_RESCAN seconds; at every
-    read while inotify cannot watch every camera."""
+    """cam_streams(skip), scanned again only after inotify saw a camera change, or every SCANS["cameras"] seconds (for
+    what inotify cannot tell: a device handed to another process); at every read while inotify cannot watch every
+    camera; never while that scan is off."""
+    if not SCANS["cameras"]["on"]:
+        _cams["stale"] = True
+        return set()
     if _cams["watch"] is None:
         _cams["watch"] = _watch_cameras()
     now = time.monotonic()
     if (not _cams["watch"] or _cams["unwatched"] or _cams["stale"] or _cams["skip"] != skip
-            or now - _cams["at"] > CAM_RESCAN):
+            or now - _cams["at"] >= SCANS["cameras"]["seconds"]):
         _cams.update(stale=False, at=now, skip=skip)  # before the scan: a change during it makes it stale again
         _cams["found"] = cam_streams(skip)
     return _cams["found"]
@@ -809,20 +812,52 @@ def screencopy_programs():
 WLR = not {"GNOME", "KDE"} & set(os.environ.get("XDG_CURRENT_DESKTOP", "").split(":"))
 _sound_on_pipewire = None  # whether pipewire-pulse is the sound server, not PulseAudio (Ubuntu 22.04 runs both)
 
+# The reads repeated on a timer (PipeWire's graph, X11's requests and the compositors' captures come as they change),
+# as the settings list them: whether each is on, and the seconds between two; the light sets both from its settings.
+# Those made by sessions() cannot be more frequent than the light's own reads, twice a second.
+SCANS = {
+    "alsa": {"name": "Microphones: straight from a sound card", "seconds": 0.5, "on": True,
+             "about": "The state of every capture device in /proc/asound: programs that record past the sound server "
+                      "(arecord -D hw:0)."},
+    "pulseaudio": {"name": "Microphones: PulseAudio", "seconds": 0.5, "on": True,
+                   "about": "The recording streams, read with pactl: only where PulseAudio, not PipeWire, carries the "
+                            "sound, or pw-dump is missing."},
+    "cameras": {"name": "Webcams: the programs' open files", "seconds": 30, "on": True,
+                "about": "Every program's open files, read when a webcam is opened or closed and also this often, for "
+                         "what that notice misses. Off, only webcams read through PipeWire are seen."},
+    "screencopy": {"name": "Screen: programs that carry wlr-screencopy", "seconds": 0.5, "on": True,
+                   "about": "Every program's executable and libraries, for captures that bypass PipeWire "
+                            "(grim, wf-recorder, wayvnc); not on GNOME and KDE Plasma, which offer no wlr-screencopy."},
+}
+if not WLR:
+    del SCANS["screencopy"]
+_scanned = {}  # key of SCANS -> (time.monotonic() of its latest read, what it found)
+
+
+def _every(key, read):
+    """read()'s latest result, read again once SCANS[key]'s seconds have passed; empty while that scan is off."""
+    if key not in SCANS or not SCANS[key]["on"]:
+        _scanned.pop(key, None)
+        return set()
+    at, found = _scanned.get(key, (-1e9, set()))
+    if (now := time.monotonic()) - at >= SCANS[key]["seconds"]:
+        _scanned[key] = now, (found := read())
+    return found
+
 
 def sessions():
     global _sound_on_pipewire
     graph = _pw()
     if _sound_on_pipewire is None:
         _sound_on_pipewire = "PipeWire" in json.loads(_pactl("-f", "json", "info")).get("server_name", "")
-    out = (graph or set()) | _x11_screens() | (screencopy_programs() if WLR else set())
+    out = (graph or set()) | _x11_screens() | _every("screencopy", screencopy_programs)
     out |= _compositor_screens(out)  # before it the programs found, so Hyprland's capture gets a name
     if graph is None or not _sound_on_pipewire:  # PulseAudio, or no pw-dump: the microphones from pactl
-        out |= mic_streams(json.loads(_pactl("-f", "json", "list", "sources")),
-                           json.loads(_pactl("-f", "json", "list", "source-outputs")),
-                           json.loads(_pactl("-f", "json", "list", "clients")))
+        out |= _every("pulseaudio", lambda: mic_streams(json.loads(_pactl("-f", "json", "list", "sources")),
+                                                        json.loads(_pactl("-f", "json", "list", "source-outputs")),
+                                                        json.loads(_pactl("-f", "json", "list", "clients"))))
     # with pw-dump, the programs behind PipeWire's own hold on a camera are its clients: do not list PipeWire itself
-    return out | _cameras(SHARED if graph is not None else ()) | alsa_streams()
+    return out | _cameras(SHARED if graph is not None else ()) | _every("alsa", alsa_streams)
 
 
 def program(pid):

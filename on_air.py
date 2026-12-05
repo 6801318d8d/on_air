@@ -20,7 +20,8 @@ The light, in the notification area:
     of the devices it uses); in the
     settings: frame shown or not, its thickness and pulse, the message shown or not, the colours,
     an alarm (off by default) that sounds every N minutes while something is in use, and how long a
-    program must keep copying the screen piece by piece (GDI, X11) to count as sharing it (default 3 s);
+    program must keep copying the screen piece by piece (GDI, X11) to count as sharing it (default 3 s),
+    and the reads repeated on a timer (the backends' SCANS): each on or off, and its pause;
   - magenta "!": the devices cannot be read (see the error log), so a broken light never
     looks like "all off".
 Menu: Settings, Close programs in use (as the question's "No"), Open log, Quit. A left click opens the settings.
@@ -83,11 +84,11 @@ if sys.platform.startswith("linux") and os.environ.get("DISPLAY") and x_answers(
     # answers: a DISPLAY left over without one (niri without xwayland-satellite) broke the light's X connection
     os.environ["QT_QPA_PLATFORM"] = "xcb"
 
-from PySide6.QtCore import qVersion, QByteArray, QLockFile, QPoint, QPointF, QRectF, QSize, Qt, QTimer
+from PySide6.QtCore import qVersion, QByteArray, QLocale, QLockFile, QPoint, QPointF, QRectF, QSize, Qt, QTimer
 from PySide6.QtGui import QColor, QFont, QGuiApplication, QIcon, QImage, QPainter, QPalette, QPen, QPixmap, QPolygon
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (QApplication, QCheckBox, QColorDialog, QComboBox, QDialog, QFrame, QHBoxLayout, QLabel, QMenu,
-                               QPlainTextEdit, QPushButton, QScrollArea, QSpinBox, QSystemTrayIcon, QToolButton, QVBoxLayout, QWidget)
+                               QPlainTextEdit, QPushButton, QScrollArea, QSpinBox, QDoubleSpinBox, QSystemTrayIcon, QToolButton, QVBoxLayout, QWidget)
 
 import backend_linux
 import layer_shell
@@ -111,7 +112,9 @@ DEFAULTS = {"ask_after_minutes": None,  # minutes without mouse or keyboard inpu
             "close_when": None,  # one of CLOSE_WHEN: close the programs at once, without asking; None = never
             "frame": True, "frame_px": 16, "frame_pulse": True, "frame_colours": COLOURS, "note": True,
             "alarm": False, "alarm_minutes": 5,
-            "screen_read_seconds": 3}  # screen reads (GDI, X11, screencopy) count as sharing once they last this long
+            "screen_read_seconds": 3,  # screen reads (GDI, X11, screencopy) count as sharing once they last this long
+            # the backend's reads on a timer: whether each is on, and the seconds between two
+            "scans": {key: {"on": scan["on"], "seconds": scan["seconds"]} for key, scan in backend.SCANS.items()}}
 CLOSE_WHEN = {None: "Never", "screensaver": "When the screensaver starts", "lock": "When the screen locks",
               "both": "When either happens"}  # settings["close_when"], as the settings list them
 SNAPSHOT = {"sessions": frozenset(), "error": None}  # written by poll(), read by the Qt timer
@@ -195,6 +198,14 @@ def load_settings():
         return {**DEFAULTS, **json.loads(SETTINGS.read_text(encoding="utf-8"))}
     except (OSError, ValueError):
         return json.loads(json.dumps(DEFAULTS))  # a fresh copy of the nested dict
+
+
+def apply_scans(scans):
+    """Hand the backend the settings' reads on a timer (key -> {"on", "seconds"}); one they lack keeps its value. Half
+    a second at least: the light reads no faster, and a pause of 0 would keep a scan running without a break."""
+    for key, scan in backend.SCANS.items():
+        mine = scans.get(key) or {}
+        scan.update(on=bool(mine.get("on", scan["on"])), seconds=max(0.5, float(mine.get("seconds", scan["seconds"]))))
 
 
 def save_settings(settings):
@@ -587,6 +598,32 @@ class SettingsDialog(QDialog):
             self.row(card, "Programs that copy the screen with GDI", self.gdi_text, control)
             self.join.clicked.connect(self.join_group)
             self.show_gdi()
+        layout.addSpacing(12)
+        layout.addWidget(text("Reads on a timer", 2, bold=True))
+        card, self.scans = self.card(layout), {}
+        for key, scan in backend.SCANS.items():
+            mine = {**DEFAULTS["scans"][key], **settings["scans"].get(key, {})}
+            switch = Switch(checked=mine["on"])
+            seconds = QDoubleSpinBox(minimum=0.5, maximum=3600, singleStep=0.5, decimals=1, value=mine["seconds"],
+                                     prefix="every ", suffix=" s")
+            seconds.setMinimumWidth(130)
+            seconds.setLocale(QLocale.c())  # a dot before the decimals, whatever the system says
+            switch.setAccessibleName(scan["name"])
+            seconds.setAccessibleName(scan["name"] + ": seconds between two reads")
+            control = QWidget()
+            line = QHBoxLayout(control)
+            line.setContentsMargins(0, 0, 0, 0)
+            line.addWidget(seconds)
+            line.addWidget(switch)
+            self.row(card, scan["name"], scan["about"], control)
+            switch.toggled.connect(seconds.setEnabled)
+            seconds.setEnabled(switch.isChecked())
+            for signal in (switch.toggled, seconds.valueChanged):
+                signal.connect(lambda *_: self.changed(self.values()))
+            self.scans[key] = switch, seconds
+        layout.addWidget(text("Each of these looks again after its own pause; the other ways wait for the system to "
+                              "report a change. A longer pause spares the processor, but a program is shown later; "
+                              "off, what it finds is not shown at all.", -1, secondary=True))
         scroll = QScrollArea(widgetResizable=True, frameShape=QFrame.Shape.NoFrame,
                              horizontalScrollBarPolicy=Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         scroll.setWidget(content)
@@ -680,7 +717,9 @@ class SettingsDialog(QDialog):
                 "frame": self.frame.isChecked(), "frame_px": self.px.value(),
                 "frame_pulse": self.pulse.isChecked(), "frame_colours": self.colours, "note": self.note.isChecked(),
                 "alarm": self.alarm.isChecked(), "alarm_minutes": self.alarm_minutes.value(),
-                "screen_read_seconds": self.read_seconds.value()}
+                "screen_read_seconds": self.read_seconds.value(),
+                "scans": {key: {"on": switch.isChecked(), "seconds": seconds.value()}
+                          for key, (switch, seconds) in self.scans.items()}}
 
 
 class AboutDialog(QDialog):
@@ -782,6 +821,7 @@ class Light:
     def __init__(self, app):
         self.app, self.icons, self.frame = app, icons(), Frame()
         self.settings = load_settings()
+        apply_scans(self.settings["scans"])
         self.open = {}       # (kind, device, pid) -> (start, program)
         self.question, self.deadline = None, None
         self.snooze = None   # minutes without input before the next question, after "Ask again in Z minutes"
@@ -931,6 +971,7 @@ class Light:
 
     def apply_settings(self, values):
         self.settings.update(values)
+        apply_scans(self.settings["scans"])
         save_settings(self.settings)
 
     def quit(self):
@@ -1085,6 +1126,9 @@ def selftest():
         assert "In the group" in member[0] and not member[2] and "Added" in added[0] and not added[2]
         assert refused[2] and refused[1].startswith("You refused") and "runs as administrator" in admin[1] and admin[2]
         assert gdi_state(True, False, None, "refused (error 8)")[1] == "refused (error 8)"  # the session's own error
+        # a filter records when one of its pin factories sends data out (2) to a client (1, 3) with an instance open
+        assert backend.capture_pin_open([(1, 1, 1), (2, 3, 1)]) and backend.capture_pin_open([(2, 1, 1)])
+        assert not backend.capture_pin_open([(2, 1, 0), (1, 1, 1), (2, 4, 1)])  # none open; data in; a bridge (4)
         import ctypes
 
         def record(event, pid, tid, reason, provider=backend.DXGKRNL):  # an EVENT_RECORD built in memory, and its data
@@ -1116,9 +1160,23 @@ def selftest():
         assert f.getnframes() == round(1.2 * f.getframerate())
     custom = {**DEFAULTS, "ask_after_minutes": 25, "answer_minutes": 3, "snooze_minutes": 90, "frame": False, "frame_px": 12, "frame_pulse": False,
               "alarm": True, "alarm_minutes": 3, "screen_read_seconds": 0, "close_when": "lock",
-              "frame_colours": {**COLOURS, "CAM": "#00ff00"}, "note": False}
+              "frame_colours": {**COLOURS, "CAM": "#00ff00"}, "note": False,
+              "scans": {**DEFAULTS["scans"], (first := next(iter(backend.SCANS))): {"on": False, "seconds": 7.5}}}
     for settings in (DEFAULTS, custom):  # the settings window gives back what it was given
         assert {**settings, **SettingsDialog(settings).values()} == settings
+    apply_scans({first: {"on": False, "seconds": 0}})  # handed to the backend, half a second at least
+    assert backend.SCANS[first]["on"] is False and backend.SCANS[first]["seconds"] == 0.5
+    apply_scans(DEFAULTS["scans"])
+    assert {key: {"on": scan["on"], "seconds": scan["seconds"]} for key, scan in backend.SCANS.items()} == DEFAULTS["scans"]
+    for b in {backend, backend_linux}:  # a read on a timer: kept until its pause has passed; nothing while it is off
+        calls, read = [], lambda: calls.append(1) or {("microphone", "Mic", 1)}
+        b.SCANS["test"] = {"on": True, "seconds": 60}
+        assert b._every("test", read) == b._every("test", read) == {("microphone", "Mic", 1)} and len(calls) == 1
+        b.SCANS["test"]["on"] = False
+        assert b._every("test", read) == set() and len(calls) == 1
+        b.SCANS["test"]["on"] = True
+        assert b._every("test", read) and len(calls) == 2  # read at once when it is switched back on
+        del b.SCANS["test"]
     seen = []
     dialog = SettingsDialog(DEFAULTS, seen.append)
     assert not dialog.minutes.parentWidget().isEnabled()  # the question is off by default

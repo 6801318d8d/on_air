@@ -27,8 +27,14 @@ script, run with [uv](https://docs.astral.sh/uv/): no installer, no administrato
   programs closed when the screensaver starts or the screen locks, below.
 
 Clicks pass through the frame and the message. A left click on the icon opens the settings
-(frame, message, colours, alarm, question, closing), which apply as you change them. The menu has
-Settings, "Close programs in use", Open log, About (logo, version, license) and Quit.
+(frame, message, colours, alarm, question, closing, reads on a timer), which apply as you change
+them. The menu has Settings, "Close programs in use", Open log, About (logo, version, license) and
+Quit.
+
+Some of the ways the light sees a device are reads repeated on a timer, not notices from the
+system. The settings' "Reads on a timer" lists them, each with a switch and the pause between two
+reads (the defaults are under [How it works](#how-it-works)). A longer pause spares the processor,
+but a program shows up later; a read switched off finds nothing.
 
 ### When you are away
 
@@ -189,15 +195,27 @@ In `%LOCALAPPDATA%\on_air` on Windows, in `~/.local/state/on_air` on Linux:
 
 | | Windows (`backend_windows.py`) | Linux (`backend_linux.py`) |
 | --- | --- | --- |
-| microphone | <ul><li>**audio engine**: WASAPI audio sessions in the Active state on every capture device</li><li>**kernel streaming**, every 2 seconds: the handles of your processes on the device of an audio capture filter (`NtQueryInformationProcess`, `DuplicateHandle`); a process records when one of them is a pin in the RUN state (`KSPROPERTY_CONNECTION_STATE`) and its own handle on the filter shows a capture pin open (`KSPROPERTY_PIN_DATAFLOW`, `KSPROPERTY_PIN_CINSTANCES`)</li></ul> | <ul><li>**PipeWire** (`pw-dump`): the clients with an active link from a microphone node (`Audio/Source`, or `Audio/Source/Virtual` as EasyEffects' microphone). Level meters (`stream.monitor`), paused streams, PipeWire's own loopbacks and a virtual microphone's own chain do not count</li><li>**ALSA**, past the sound server: the capture devices in the `RUNNING` state and their owner (`/proc/asound/card*/pcm*c/sub*/status`)</li><li>**PulseAudio, or without `pw-dump`**: the recording streams (`pactl -f json list source-outputs`); level meters go by the volume control's name, as in GNOME Shell and plasma-pa</li></ul> |
-| webcam | Media Foundation's sensor activity monitor (`MFCreateSensorActivityMonitor`) | <ul><li>processes holding a camera's `/dev/video*` open (`/proc/<pid>/fd`), looked for when inotify reports a device opened or closed, and every 30 seconds</li><li>the clients with an active link from a camera node (`Video/Source`) in PipeWire: Flatpak apps, through the camera portal</li></ul> |
+| microphone | <ul><li>**audio engine**: WASAPI audio sessions in the Active state on every capture device</li><li>**kernel streaming**, every 2 seconds by default: the handles of your processes on the device of an audio capture filter (`NtQueryInformationProcess`, `DuplicateHandle`); a process records when one of them is a pin in the RUN state (`KSPROPERTY_CONNECTION_STATE`) and its own handle on the filter shows a capture pin open (`KSPROPERTY_PIN_DATAFLOW`, `KSPROPERTY_PIN_CINSTANCES`)</li></ul> | <ul><li>**PipeWire** (`pw-dump`): the clients with an active link from a microphone node (`Audio/Source`, or `Audio/Source/Virtual` as EasyEffects' microphone). Level meters (`stream.monitor`), paused streams, PipeWire's own loopbacks and a virtual microphone's own chain do not count</li><li>**ALSA**, past the sound server: the capture devices in the `RUNNING` state and their owner (`/proc/asound/card*/pcm*c/sub*/status`)</li><li>**PulseAudio, or without `pw-dump`**: the recording streams (`pactl -f json list source-outputs`); level meters go by the volume control's name, as in GNOME Shell and plasma-pa</li></ul> |
+| webcam | Media Foundation's sensor activity monitor (`MFCreateSensorActivityMonitor`) | <ul><li>processes holding a camera's `/dev/video*` open (`/proc/<pid>/fd`), looked for when inotify reports a device opened or closed, and every 30 seconds by default</li><li>the clients with an active link from a camera node (`Video/Source`) in PipeWire: Flatpak apps, through the camera portal</li></ul> |
 | screen | <ul><li>**Windows.Graphics.Capture**: the per-user service `CaptureService_<id>` runs while any capture does; the program is the one with a thread started in `GraphicsCapture.dll`</li><li>**Desktop Duplication**: the graphics kernel's list of the processes duplicating each monitor (`D3DKMTEscape`, `D3DKMT_ESCAPE_OUTPUTDUPL_SNAPSHOT`, an idea taken from [ScreenLight](https://github.com/Zephkek/ScreenLight))</li><li>**GDI**: the events of Windows' Win32k provider for each read of the screen, received through a real-time ETW session</li><li>**GDI copies of one window**: the graphics kernel's events (DxgKrnl, event 103) logged by each copy, told apart by the reason that the light's own copy of a hidden window of its own logs when it starts, in the same ETW session</li></ul> | <ul><li>**Wayland, any desktop**: the clients with an active link from a video stream published in PipeWire (`Stream/Output/Video`: the screen casts of KWin, Mutter and the wlroots portal). A program connected through the portal is named by the PID it gives itself or, in a Flatpak sandbox, by its app id. Previews (Plasma's taskbar thumbnails, the share dialog) do not count</li><li>**niri and Hyprland**: their event sockets report the captures that bypass PipeWire: niri's wlr-screencopy captures with the program's PID; Hyprland's wlr-screencopy and ext-image-copy-capture captures, one report per frame copied</li><li>**wlr-screencopy, on the other wlroots desktops**: your processes whose program or libraries carry the interface name `zwlr_screencopy_manager_v1` or `zwlr_export_dmabuf_manager_v1`, apart from the compositor and the portal; a VNC server only while a TCP connection is established</li><li>**X11**: the requests that read the screen (GetImage, ShmGetImage, CopyArea from the root window), copied to the light by the RECORD extension, with their process from X-Resource</li></ul> |
 | time without input | `GetLastInputInfo` | GNOME: Mutter's `org.gnome.Mutter.IdleMonitor.GetIdletime` over D-Bus. Other Wayland desktops: the Wayland protocol ext-idle-notify-v1, version 2, which counts only input and not the idle inhibitors that video calls hold. X11: the MIT-SCREEN-SAVER extension |
 | screensaver and lock | `SystemParametersInfo(SPI_GETSCREENSAVERRUNNING)`; the session's lock flag (`WTSQuerySessionInformation`, `WTSSessionInfoEx`) | <ul><li>**lock**: logind's `LockedHint` of the session over D-Bus (GNOME and KDE set it), or a screen locker among this user's processes (sway and the other wlroots desktops, Hyprland, niri)</li><li>**screensaver**: `org.gnome.ScreenSaver.GetActive` on GNOME, `org.freedesktop.ScreenSaver.GetActive` elsewhere (KDE), and the MIT-SCREEN-SAVER state on X11</li></ul> |
+| frame and message | Qt windows, always on top and transparent to input | <ul><li>**Wayland with layer-shell** (sway, labwc, river, niri, Hyprland, KDE Plasma): surfaces of the wlr-layer-shell protocol on the overlay layer, drawn by a small client of its own on the Wayland socket (`layer_shell.py`), anchored to each monitor's work area, with an empty input region so clicks pass; Qt draws the message into an image, and the pulse rewrites the edges' transparency</li><li>**GNOME and X11**: Qt windows, through XWayland on GNOME</li></ul> |
 | closing a program | `TerminateProcess` | SIGTERM |
 
 The devices are read twice a second, in a thread of their own; PipeWire's graph is kept up to
 date by `pw-dump --monitor`, which prints only what changes. The interface is Qt (PySide6).
+
+The reads repeated on a timer, with their default pause, which the settings change or switch
+off:
+
+| | Windows | Linux |
+| --- | --- | --- |
+| microphone | audio engine sessions, 0.5 s; kernel streaming, 2 s | ALSA, 0.5 s; PulseAudio (`pactl`), 0.5 s |
+| webcam | | the processes' open files, 30 s |
+| screen | Windows.Graphics.Capture's service, 0.5 s, and its programs, 5 s while a capture runs; Desktop Duplication, 0.5 s | wlr-screencopy programs, 0.5 s (not on GNOME and KDE Plasma) |
+
+A read made with the devices' own reads cannot come more often than they do, twice a second.
 
 ## Limits
 
@@ -209,6 +227,10 @@ date by `pw-dump --monitor`, which prints only what changes. The interface is Qt
   shuts down are not logged.
 - On Linux with PulseAudio instead of PipeWire, level meters are told apart only by name, as
   GNOME and KDE do: another program's meter counts as a program recording.
+- On river 0.5 the frame and the message need a window manager that binds `river_layer_shell_v1`:
+  without one, river closes them.
+- On a Wayland desktop with neither layer-shell nor an X server, the frame and the message are not
+  shown; the tray icon still works.
 
 ## License
 
