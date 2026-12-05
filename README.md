@@ -57,11 +57,11 @@ It is off by default: a call listened to for a long time without touching anythi
 closed if nobody saw the window. Where the desktop cannot tell how long you have been away, the
 settings say so and the question never comes.
 
-**Close them without asking** (never by default): when the screensaver starts, when the screen
-locks, or when either happens, the programs then using the microphone, the webcam or the screen
-are closed at once, as by "No", and a question already waiting goes away. Each start or lock
-closes once. On Windows the screensaver counts only if one is chosen in Windows' settings. On
-Linux the screensaver is GNOME's or KDE's (on either, it comes on when the screen blanks or
+**Close them without asking** has two check boxes, "When the screensaver starts" and "When the
+screen locks", both off by default. With one ticked, that event closes at once the programs then
+using the microphone, the webcam or the screen, as "No" does, and a question already waiting goes
+away. Each start or lock closes once. On Windows the screensaver counts only if one is chosen in
+Windows' settings. On Linux the screensaver is GNOME's or KDE's (on either, it comes on when the screen blanks or
 locks) or X11's, and the lock is the one GNOME and KDE report to logind, or a screen locker
 running (swaylock, hyprlock, gtklock, waylock, i3lock, slock, xsecurelock, physlock); Linux
 checks every 5 seconds.

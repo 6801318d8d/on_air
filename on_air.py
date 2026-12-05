@@ -34,8 +34,8 @@ is turned off while it waits. "Yes" does nothing; "Ask again in Z minutes" makes
 minutes without input instead of X; "No", or no answer before the countdown ends, closes those programs,
 once. Where the desktop cannot tell the idle time (the backend's IDLE_NOTE says why), it never comes. After a
 close, only a new absence (input, then X minutes without) brings the next question.
-Close without asking (settings: never by default; when the screensaver starts, when the screen locks, or
-either): the programs in use then are closed at once, as by "No" (the backends' away() reads both states).
+Close without asking (settings: two check boxes, when the screensaver starts and when the screen locks, both
+off by default): the programs in use then are closed at once, as by "No" (the backends' away() reads both states).
 
 Files, in %LOCALAPPDATA%\\on_air (Windows) or ~/.local/state/on_air (Linux), moved there from the
 folder cam_mic_tray, the project's name until 2026-12-05, at the first start:
@@ -87,7 +87,7 @@ if sys.platform.startswith("linux") and os.environ.get("DISPLAY") and x_answers(
 from PySide6.QtCore import qVersion, QByteArray, QLocale, QLockFile, QPoint, QPointF, QRectF, QSize, Qt, QTimer
 from PySide6.QtGui import QColor, QFont, QGuiApplication, QIcon, QImage, QPainter, QPalette, QPen, QPixmap, QPolygon
 from PySide6.QtSvg import QSvgRenderer
-from PySide6.QtWidgets import (QApplication, QCheckBox, QColorDialog, QComboBox, QDialog, QFrame, QHBoxLayout, QLabel, QMenu,
+from PySide6.QtWidgets import (QApplication, QCheckBox, QColorDialog, QDialog, QFrame, QHBoxLayout, QLabel, QMenu,
                                QPlainTextEdit, QPushButton, QScrollArea, QSpinBox, QDoubleSpinBox, QSystemTrayIcon, QTabWidget, QToolButton, QVBoxLayout, QWidget)
 
 import backend_linux
@@ -109,14 +109,12 @@ LOG, SETTINGS, ERRORS, ALARM = (DIR / "on_air_log.csv", DIR / "settings.json", D
 DEFAULTS = {"ask_after_minutes": None,  # minutes without mouse or keyboard input before the question; None = never
             # off by default: it would close a call listened to for long without touching anything
             "answer_minutes": 5, "snooze_minutes": 60,  # the question's countdown, and its "Ask again in Z minutes"
-            "close_when": None,  # one of CLOSE_WHEN: close the programs at once, without asking; None = never
+            "close_when": None,  # "screensaver", "lock" or "both": close the programs at once, without asking; None = never
             "frame": True, "frame_px": 16, "frame_pulse": True, "frame_colours": COLOURS, "note": True,
             "alarm": False, "alarm_minutes": 5,
             "screen_read_seconds": 3,  # screen reads (GDI, X11, screencopy) count as sharing once they last this long
             # the backend's reads on a timer: whether each is on, and the seconds between two
             "scans": {key: {"on": scan["on"], "seconds": scan["seconds"]} for key, scan in backend.SCANS.items()}}
-CLOSE_WHEN = {None: "Never", "screensaver": "When the screensaver starts", "lock": "When the screen locks",
-              "both": "When either happens"}  # settings["close_when"], as the settings list them
 SNAPSHOT = {"sessions": frozenset(), "error": None}  # written by poll(), read by the Qt timer
 
 
@@ -526,9 +524,14 @@ class SettingsDialog(QDialog):
         self.minutes = QSpinBox(minimum=1, maximum=24 * 60, value=minutes or 15, suffix=" minutes")  # 15: offered when it is switched on
         self.answer_minutes = QSpinBox(minimum=1, maximum=120, value=settings["answer_minutes"], suffix=" minutes")
         self.snooze = QSpinBox(minimum=1, maximum=24 * 60, value=settings["snooze_minutes"], suffix=" minutes")
-        self.close_when = QComboBox()
-        self.close_when.addItems(CLOSE_WHEN.values())
-        self.close_when.setCurrentIndex(list(CLOSE_WHEN).index(settings["close_when"]))
+        self.close_on = {state: QCheckBox(label, checked=settings["close_when"] in (state, "both"))
+                         for state, label in (("screensaver", "When the screensaver starts"),
+                                              ("lock", "When the screen locks"))}
+        close_on = QWidget()
+        boxes = QVBoxLayout(close_on)
+        boxes.setContentsMargins(0, 0, 0, 0)
+        for box in self.close_on.values():
+            boxes.addWidget(box)
         self.alarm = Switch(checked=settings["alarm"])
         self.alarm.toggled.connect(lambda on: on and backend.play(alarm_sound()))  # let it be heard once
         self.alarm_minutes = QSpinBox(minimum=1, maximum=240, value=settings["alarm_minutes"], suffix=" minutes")
@@ -548,6 +551,16 @@ class SettingsDialog(QDialog):
             row.addWidget(button)
 
         self.tabs, pages = QTabWidget(documentMode=True), []
+        # the Windows 11 style marks the current tab only by a faint background: an accent bar under it instead
+        # shortcut: colours taken when the window opens; a light/dark switch meanwhile shows once it is reopened
+        accent, dim, ink = (self.palette().color(role).name() for role in (
+            QPalette.ColorRole.Accent, QPalette.ColorRole.PlaceholderText, QPalette.ColorRole.WindowText))
+        self.tabs.tabBar().setStyleSheet(
+            f"QTabBar::tab {{ background: transparent; border: 1px solid transparent; border-bottom: 3px solid transparent;"
+            f" padding: 5px 11px 4px 11px; margin-right: 4px; color: {dim}; }}"
+            f"QTabBar::tab:selected {{ border-bottom-color: {accent}; color: {ink}; }}"
+            f"QTabBar::tab:hover:!selected {{ color: {ink}; border-bottom-color: {dim}; }}"
+            f"QTabBar::tab:focus {{ border: 1px dotted {ink}; border-bottom: 3px solid {accent}; }}")  # keyboard only
 
         def page(title):
             """A tab's page; it scrolls when the screen is shorter than the window (a laptop at 150%)."""
@@ -583,8 +596,7 @@ class SettingsDialog(QDialog):
                     self.row(card, "Ask again after", "For the question's \"Ask again\" button: minutes without mouse "
                              "or keyboard input before the next question, instead of the ones above.", self.snooze, indent=True)]
         self.row(card, "Close them without asking",
-                 "At once, when the screensaver starts or the screen locks while the microphone, the webcam or screen "
-                 "sharing is in use.", self.close_when)
+                 "At once, while something is in use.", close_on)
         layout.addWidget(text("Closing ends, once, every program using the microphone, the webcam or the screen at that "
                               "moment." + ("" if backend.idle_seconds() is not None else
                                            " This desktop does not tell how long the mouse and the keyboard have been "
@@ -652,7 +664,7 @@ class SettingsDialog(QDialog):
                 w.setEnabled(switch.isChecked())
         for signal in (self.frame.toggled, self.pulse.toggled, self.note.toggled, self.ask.toggled, self.alarm.toggled,
                        self.px.valueChanged, self.minutes.valueChanged, self.answer_minutes.valueChanged,
-                       self.snooze.valueChanged, self.close_when.currentIndexChanged,
+                       self.snooze.valueChanged, *(box.toggled for box in self.close_on.values()),
                        self.alarm_minutes.valueChanged, self.read_seconds.valueChanged):
             signal.connect(lambda *_: self.changed(self.values()))
         self.setMinimumWidth(640)
@@ -660,6 +672,7 @@ class SettingsDialog(QDialog):
         tall = (max(layout.parentWidget().heightForWidth(640 - 32) for layout in pages)
                 + 12 + self.tabs.tabBar().sizeHint().height() + footer.sizeHint().height())
         self.resize(640, min(tall, QGuiApplication.primaryScreen().availableGeometry().height() - 60))
+        self.frame.setFocus()  # not the tab bar: its focus ring would show before any key is pressed
 
     @staticmethod
     def card(layout):
@@ -720,9 +733,10 @@ class SettingsDialog(QDialog):
             self.changed(self.values())
 
     def values(self):
+        close_on = [state for state, box in self.close_on.items() if box.isChecked()]
         return {"ask_after_minutes": self.minutes.value() if self.ask.isChecked() else None,
                 "answer_minutes": self.answer_minutes.value(), "snooze_minutes": self.snooze.value(),
-                "close_when": list(CLOSE_WHEN)[self.close_when.currentIndex()],
+                "close_when": "both" if len(close_on) == 2 else (close_on[0] if close_on else None),
                 "frame": self.frame.isChecked(), "frame_px": self.px.value(),
                 "frame_pulse": self.pulse.isChecked(), "frame_colours": self.colours, "note": self.note.isChecked(),
                 "alarm": self.alarm.isChecked(), "alarm_minutes": self.alarm_minutes.value(),
@@ -1173,6 +1187,8 @@ def selftest():
               "scans": {**DEFAULTS["scans"], (first := next(iter(backend.SCANS))): {"on": False, "seconds": 7.5}}}
     for settings in (DEFAULTS, custom):  # the settings window gives back what it was given
         assert {**settings, **SettingsDialog(settings).values()} == settings
+    for when in (None, "screensaver", "lock", "both"):  # the two check boxes give back each value
+        assert SettingsDialog({**DEFAULTS, "close_when": when}).values()["close_when"] == when
     apply_scans({first: {"on": False, "seconds": 0}})  # handed to the backend, half a second at least
     assert backend.SCANS[first]["on"] is False and backend.SCANS[first]["seconds"] == 0.5
     apply_scans(DEFAULTS["scans"])
