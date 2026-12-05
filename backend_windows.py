@@ -657,11 +657,6 @@ class OVERLAPPED(ctypes.Structure):
                 ("offset_high", DWORD), ("event", HANDLE)]
 
 
-class HANDLE_ENTRY(ctypes.Structure):  # PROCESS_HANDLE_TABLE_ENTRY_INFO
-    _fields_ = [("value", HANDLE), ("handle_count", ctypes.c_size_t), ("pointer_count", ctypes.c_size_t),
-                ("access", ULONG), ("type_index", ULONG), ("attributes", ULONG), ("reserved", ULONG)]
-
-
 class IO_STATUS_BLOCK(ctypes.Structure):
     _fields_ = [("status", c_void_p), ("information", ctypes.c_size_t)]
 
@@ -720,8 +715,9 @@ def _filter_pins(h):
             for pin in range(min(_pin_number(h, 1, 0) or 0, 64))]                         # CINSTANCES; of CTYPES
 
 
-def _handles(process):
-    """The handle table of a process (NtQueryInformationProcess, ProcessHandleInformation), or []."""
+def _handles(process, type_index=None):
+    """(value, access, object type index) of the handles of a process (NtQueryInformationProcess,
+    ProcessHandleInformation), only those of type type_index if given; or []."""
     size = 0x8000
     while size < 1 << 26:
         buf, need = ctypes.create_string_buffer(size), ULONG()
@@ -731,7 +727,13 @@ def _handles(process):
             continue
         if status:
             return []
-        return list((HANDLE_ENTRY * ctypes.c_size_t.from_buffer(buf).value).from_buffer(buf, 2 * ctypes.sizeof(c_void_p)))
+        # a 16-byte header (the count), then PROCESS_HANDLE_TABLE_ENTRY_INFO of 40 bytes: HandleValue, HandleCount,
+        # PointerCount (8 bytes each), GrantedAccess, ObjectTypeIndex, HandleAttributes, Reserved (4 each); read
+        # as raw numbers, since one ctypes object per handle cost 0.05 s per scan of all processes
+        raw = buf.raw[:16 + 40 * ctypes.c_size_t.from_buffer(buf).value]
+        words, quads = memoryview(raw).cast("I"), memoryview(raw).cast("Q")
+        return [(quads[2 + 5 * i], words[10 + 10 * i], kind) for i, kind in enumerate(words[11::10].tolist())
+                if type_index in (None, kind)]
     return []
 
 
@@ -792,19 +794,24 @@ def _ks_devices():
 def _file_type_index():
     with open(__file__, "rb") as f:
         mine = msvcrt.get_osfhandle(f.fileno())
-        return next((e.type_index for e in _handles(kernel32.GetCurrentProcess()) if e.value == mine), None)
+        return next((kind for value, _, kind in _handles(kernel32.GetCurrentProcess()) if value == mine), None)
 
 
-def _process_ks(pid, devices):
+def _process_ks(pid, devices, known):
     """The devices on which process pid has a kernel-streaming pin running (KSPROPERTY_CONNECTION_STATE = KSSTATE_RUN)
-    while one of its filter handles on the same device (where that property fails) shows a capture pin open."""
-    running, capturing = set(), set()
+    while one of its filter handles on the same device (where that property fails) shows a capture pin open. known:
+    (handle value, access) -> the device of that handle (None: not an audio capture filter's), from the earlier scans
+    of this process, so that only new handles are copied and asked; updated."""
+    running, capturing, seen = set(), set(), {}
     if process := kernel32.OpenProcess(0x0440, False, pid):  # QUERY_INFORMATION | DUP_HANDLE
         try:
-            for e in _handles(process):
-                if e.type_index == _file_type and (h := _duplicate(process, e.value)):
+            for value, access, _ in _handles(process, _file_type):
+                if (key := (value, access)) in known and known[key] not in devices:
+                    seen[key] = known[key]
+                elif h := _duplicate(process, value):
                     try:
-                        if (dev := _ks_device(h)) in devices:
+                        seen[key] = dev = known[key] if key in known else _ks_device(h)
+                        if dev in devices:
                             if (state := _ks_number(h, KSPROPERTY(_KS_CONNECTION, 0, 1))) == 3:
                                 running.add(dev)
                             elif state is None and capture_pin_open(_filter_pins(h)):
@@ -813,21 +820,26 @@ def _process_ks(pid, devices):
                         kernel32.CloseHandle(h)
         finally:
             kernel32.CloseHandle(process)
+    known.clear()
+    known.update(seen)
     return running & capturing
 
 
-def _ks_scan(now):
+def _ks_scan(now, cache, devices=None):
     """{("microphone", device name, pid)}: the kernel-streaming recordings of the processes this account can read;
-    now["pid"] is the process being read."""
+    now["pid"] is the process being read; cache: pid -> its handles' devices (see _process_ks); devices: those of
+    _ks_devices(), read again if not given."""
     global _file_type
     if _file_type is None:
         _file_type = _file_type_index()
-    devices, found, pids, got = _ks_devices(), set(), (DWORD * 8192)(), DWORD()
+    devices, found, pids, got = _ks_devices() if devices is None else devices, set(), (DWORD * 8192)(), DWORD()
     psapi.EnumProcesses(pids, ctypes.sizeof(pids), byref(got))
-    for pid in pids[:got.value // 4]:
-        if pid not in (0, os.getpid()) and pid not in _ks_hung:
-            now["pid"] = pid
-            found |= {("microphone", devices[dev], pid) for dev in _process_ks(pid, devices)}
+    alive = set(pids[:got.value // 4])
+    for pid in cache.keys() - alive:
+        del cache[pid]
+    for pid in alive - {0, os.getpid()} - _ks_hung:
+        now["pid"] = pid
+        found |= {("microphone", devices[dev], pid) for dev in _process_ks(pid, devices, cache.setdefault(pid, {}))}
     return found
 
 
@@ -836,12 +848,21 @@ def _watch_ks():
     program's own I/O on it (a pipe being read), so each scan runs in a thread of its own: one that has not ended in
     5 s is left waiting, and the program it was reading is not read again."""
     global KS, _ks_error
+    cache, scans = {}, 0
     while True:
+        # shortcut: a handle closed and its value reused with the same access between two scans keeps the old
+        # handle's device, and a sound card plugged in is not seen, until the cache is emptied and the devices read
+        # again, every 15 scans (30 s by default); ask every handle and device each time if it matters
+        if scans % 15 == 0:
+            cache, devices = {}, {}
+        scans += 1
         result, now = [], {"pid": None}
 
-        def scan():
+        def scan(cache=cache, devices=devices):
             try:
-                result.append(_ks_scan(now))
+                if not devices:
+                    devices.update(_ks_devices())
+                result.append(_ks_scan(now, cache, devices))
             except Exception:
                 result.append(traceback.format_exc())
 
@@ -850,6 +871,7 @@ def _watch_ks():
         thread.join(5)
         if not result:
             _ks_hung.add(now["pid"])  # shortcut: kept by pid, so a later process with that pid is not read; rare
+            cache = {}  # the stuck scan still holds the old one
         elif isinstance(result[0], str):
             _ks_error = result[0]
         else:
