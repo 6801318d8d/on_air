@@ -610,6 +610,7 @@ class Question(QDialog):
         self.setFont(font)
         self.using, self.countdown = QLabel(), QLabel()
         layout, row = QVBoxLayout(self), QHBoxLayout()
+        layout.setSizeConstraint(QVBoxLayout.SizeConstraint.SetFixedSize)  # as large as its text, and tiling desktops (sway) float a fixed size
         for words, said in (("Yes, I still need them", "yes"), (f"Ask again in {snooze} minutes", "later"),
                             ("No, close them", "no")):
             button = QPushButton(words)

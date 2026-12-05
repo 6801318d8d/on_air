@@ -153,6 +153,7 @@ def _watch_wayland_idle():
                     _idle["read"] = lambda: 0.0 if _idle["since"] is None else time.monotonic() - _idle["since"]
                 elif obj == 6:  # idled, resumed
                     _idle["since"] = time.monotonic() - IDLE_PROBE if opcode == 0 else None
+                    _idle["at"] = -1e9  # read it again now: a touch must not leave the old idle time for 5 s
             IDLE_NOTE = "the compositor closed the connection"
     except Exception as e:
         IDLE_NOTE = f"{type(e).__name__}: {e}"
