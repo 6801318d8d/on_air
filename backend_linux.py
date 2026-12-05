@@ -67,13 +67,14 @@ _idle = {"read": None, "since": None, "value": None, "at": -1e9}  # since: monot
 IDLE_NOTE = "starting"  # why idle_seconds() is None, for the settings
 
 
-def idle_seconds():
-    """Seconds without mouse or keyboard input, or None where this desktop cannot tell (IDLE_NOTE says why)."""
+def idle_seconds(fresh=False):
+    """Seconds without mouse or keyboard input, or None where this desktop cannot tell (IDLE_NOTE says why);
+    fresh: read it now instead of counting on from a read up to 5 s old."""
     global IDLE_NOTE
     read, now = _idle["read"], time.monotonic()
     if read is None:
         return None
-    if now - _idle["at"] >= 5:  # gdbus or an X request at most every 5 s: the thresholds are minutes
+    if fresh or now - _idle["at"] >= 5:  # gdbus or an X request at most every 5 s: the thresholds are minutes
         try:
             _idle["value"], _idle["at"] = read(), now
         except Exception as e:  # gdbus gone, the X server gone: the question stops, the light goes on

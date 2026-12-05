@@ -1,4 +1,6 @@
-# cam_mic_tray
+<img src="docs/logo.svg" width="128" alt="">
+
+# On Air
 
 A taskbar light that tells you, in a way you cannot miss, when a program is using your
 microphone or your webcam, or sharing your screen. It logs every session and, if you want,
@@ -19,13 +21,13 @@ script, run with [uv](https://docs.astral.sh/uv/): no installer, no administrato
   orange for screen sharing, magenta for several at once.
 - **Message at the top of each screen**: "In use", then each program after the icons of the
   devices it uses.
-- **Log**: one row per session in `cam_mic_log.csv`.
+- **Log**: one row per session in `on_air_log.csv`.
 - **Alarm** (off by default): a short sound every few minutes while something is in use.
 - **Question when you are away** (off by default), below.
 
 Clicks pass through the frame and the message. A left click on the icon opens the settings
 (frame, message, colours, alarm, question), which apply as you change them. The menu has
-Settings, "Close the programs using microphone, webcam or screen", Open log and Quit.
+Settings, "Close programs in use", Open log, About (logo, version, license) and Quit.
 
 ### Question when you are away
 
@@ -40,7 +42,7 @@ typed elsewhere cannot answer it.
 - **Ask again in Z minutes** (default 60): the next question waits for Z minutes without input
   instead of X, for a long call you only listen to.
 - **No, close them**, or no answer before the countdown ends: those programs are closed, once.
-  The menu entry "Close the programs using microphone, webcam or screen" does the same at any
+  The menu entry "Close programs in use" does the same at any
   moment.
 
 It is off by default: a call listened to for a long time without touching anything would be
@@ -53,24 +55,25 @@ settings say so and the question never comes.
 
 | | Microphone | Webcam | Screen sharing |
 | --- | --- | --- | --- |
-| **Windows 11** | ✅ any program recording through Windows' audio engine (WASAPI, and the APIs built on it: DirectShow, Media Foundation, WinMM)<br>❓ ASIO drivers, which bypass the audio engine | ✅ any program using a camera through Media Foundation or DirectShow<br>❓ virtual cameras and some drivers | ✅ Windows.Graphics.Capture<br>✅ Desktop Duplication (DXGI)<br>✅ GDI reads of the screen (BitBlt, PrintWindow) with the account in Performance Log Users, or the light run as administrator; ❌ otherwise<br>❌ GDI reads of a window's own image (OBS's window capture, BitBlt method)<br>✅ a capture by a program run as administrator or by another user, without its name |
+| **Windows 11** | ✅ any program recording through Windows' audio engine (WASAPI, shared or exclusive, and the APIs built on it: DirectShow, Media Foundation, WinMM), ASIO drivers built on it included (FlexASIO)<br>❌ kernel streaming (WDM-KS), which bypasses the audio engine: ASIO4ALL, and probably the ASIO drivers of audio interfaces | ✅ any program using a camera through Media Foundation or DirectShow (USB cameras, and Windows 11's own virtual cameras, named as the program reading them)<br>❌ a program reading a DirectShow virtual camera (OBS's): the light shows the program that feeds it, while that reads a real camera<br>❓ infrared cameras, vendor drivers | ✅ Windows.Graphics.Capture<br>✅ Desktop Duplication (DXGI)<br>✅ GDI reads of the screen (BitBlt, PrintWindow) and GDI copies of one window's image (OBS's Window Capture, BitBlt method), with the account in Performance Log Users, or the light run as administrator; ❌ otherwise<br>❌ GDI copies of windows that GDI cannot read (VS Code and other Chromium or Electron apps), which come out black<br>✅ a capture by a program run as administrator or by another user, without its name |
 | **Linux, Wayland** | ✅ through PipeWire<br>✅ through PulseAudio<br>✅ straight from the sound card (ALSA)<br>(level meters do not count) | ✅ `/dev/video*` opened directly<br>✅ through PipeWire (the camera portal: Flatpak apps) | ✅ through PipeWire, on any desktop: the portal's screen casts (browsers, OBS, video calls)<br>✅ wlr-screencopy (`grim`, `wf-recorder`, `wayvnc`, `wl-mirror`) on sway, labwc, river, niri and Hyprland: a program that carries its code counts while it runs<br>❓ a program that captures only through the newer ext-image-copy-capture |
 | **Linux, X11** | as on Wayland | as on Wayland | ✅ GetImage, MIT-SHM and CopyArea of a quarter of the screen or more<br>❌ Composite or OpenGL capture (OBS's window capture), a browser sharing one window<br>❌ an X server without the RECORD extension |
 | **macOS** | ❌ not supported | ❌ not supported | ❌ not supported |
 
-Screen reads (GDI, X11, screencopy) count once they last 3 seconds, so a single screenshot does
+Screen reads (GDI, GDI window copies, X11, screencopy) count once they last 3 seconds, so a single screenshot does
 not light the tray (setting "Screen reads count after").
 
 ### Programs tested
 
 | System | Seen | Not counted, as intended |
 | --- | --- | --- |
-| Windows 11 (build 26300) | Microsoft Teams (microphone, webcam, screen); Chrome 158 and Edge 158 sharing the screen or a window, as Meet, Discord and Zoom do in a browser (Chrome's share picker reads the screen for its thumbnails, so the light comes on as soon as it opens); Firefox 159; OBS 33's Display Capture and Window Capture (Windows 10 method); ffmpeg's `dshow`, `gfxcapture`, `ddagrab` and `gdigrab`; .NET's `CopyFromScreen`; Zoom Workplace 7.1.9 (microphone, webcam); AnyDesk 9.8.5 not installed, an incoming session | Thunderbird and Firefox reading the screen once when they open a page |
+| Windows 11 (build 26300) | Microsoft Teams (microphone, webcam, screen); Chrome 158 and Edge 158 sharing the screen or a window, as Meet, Discord and Zoom do in a browser (Chrome's share picker reads the screen for its thumbnails, so the light comes on as soon as it opens); Firefox 159; OBS 33's Display Capture and Window Capture (Windows 10 method); ffmpeg's `dshow`, `gfxcapture`, `ddagrab` and `gdigrab`; .NET's `CopyFromScreen`; Zoom Workplace 7.1.9 (microphone, webcam); AnyDesk 9.8.5 not installed, an incoming session; FlexASIO 1.10b (WASAPI, shared and exclusive); OBS 33 with its virtual camera, as the program reading the real camera; a Windows 11 virtual camera (VCamSample 1.0, `MFCreateVirtualCamera`) read through Media Foundation and by ffmpeg through DirectShow; a test program copying a window with GDI (`GetDC` or `GetWindowDC`, then `BitBlt`, as OBS's Window Capture with the BitBlt method) | Thunderbird and Firefox reading the screen once when they open a page |
 | Fedora 45, KDE Plasma 6.8.4 and GNOME 51 (Wayland) | `parecord`, `pw-record`, `arecord` straight from a sound card, a program recording from EasyEffects' microphone; `ffmpeg` and a GStreamer program on a webcam; GNOME Snapshot from Flathub; a screen cast through the portal | level meters (pavucontrol, GNOME's sound settings), paused recordings, Plasma's taskbar thumbnails |
 | Fedora 45, sway 1.12, labwc 0.20.2, river 0.5.1, niri 26.04, Hyprland 0.57 | `wayvnc` with a VNC client connected, `wf-recorder`, `wl-mirror` (not on niri) | `wayvnc` with no client, `grim` (one screenshot), a terminal |
 | Xvfb | `xwd`, ImageMagick's `import`, `ffmpeg -f x11grab` | |
 
-Not seen: OBS's Window Capture with the BitBlt method. Not tested yet: TeamViewer, Discord's
+Not seen: ASIO4ALL 2.22, FlexASIO's WDM-KS backend
+and any recording through kernel streaming; ffmpeg reading OBS's virtual camera. Not tested yet: OBS's Window Capture with the BitBlt method itself, TeamViewer, Discord's
 desktop app, screen sharing in Zoom's desktop app, and an installed AnyDesk, which runs as a
 Windows service. The Linux tests ran in a virtual machine, with a virtual microphone and sound
 card (`snd-aloop`) and the kernel's virtual webcam (`vivid`); X11 only on Xvfb, since Fedora 45
@@ -85,10 +88,14 @@ device is opened. **While they run, the light stays grey.**
   `CopyFromScreen`) are seen only through Windows' event traces, which need your account in the
   "Performance Log Users" group, or the light run as administrator. The settings show whether
   your account is in the group, and "Join the group" adds it after one administrator prompt;
-  then sign out and in again. A GDI copy of one window's own image (OBS's Window Capture, BitBlt
-  method) logs no event and is never seen.
+  then sign out and in again. Copies of one window's image (OBS's Window Capture, BitBlt method)
+  are seen the same way, through the graphics kernel's events.
 - **Windows, other accounts**: a capture by a program run as administrator or by another user
   is seen as "unknown program", which cannot be closed.
+- **Windows, kernel streaming and virtual cameras**: a recording through kernel streaming
+  (WDM-KS: ASIO4ALL, and probably the ASIO drivers of audio interfaces) bypasses the audio
+  engine, which is what the light asks. A program reading a DirectShow virtual camera, such as
+  OBS's, is not seen; the program feeding the virtual camera is, while it reads a real camera.
 - **Linux, Wayland**: niri reports captures that bypass PipeWire (wlr-screencopy), and Hyprland
   reports them without the program; sway, labwc and river report them to no one. So the light
   looks for the programs that carry wlr-screencopy's code: such a program counts while it runs,
@@ -129,35 +136,35 @@ device is opened. **While they run, the light stays grey.**
 
 ## Run
 
-    uv run --script cam_mic_tray.py
+    uv run --script on_air.py
 
 On Windows, without a console window:
 
-    uvw run -q --gui-script cam_mic_tray.py
+    uvw run -q --gui-script on_air.py
 
 Self-test (checks the logic and reads the devices once):
 
-    uv run --script cam_mic_tray.py --selftest
+    uv run --script on_air.py --selftest
 
 ## Start at login
 
 - **Windows**: press Win+R, type `shell:startup`, and create there a shortcut with target
-  `uvw.exe run -q --gui-script "C:\path\to\cam_mic_tray\cam_mic_tray.py"` (`uvw.exe` is next
+  `uvw.exe run -q --gui-script "C:\path\to\on_air\on_air.py"` (`uvw.exe` is next
   to `uv.exe`, usually in `%USERPROFILE%\.local\bin`).
-- **Linux**: create `~/.config/autostart/cam_mic_tray.desktop`:
+- **Linux**: create `~/.config/autostart/on_air.desktop`:
 
       [Desktop Entry]
       Type=Application
-      Name=cam_mic_tray
-      Exec=uv run --script /path/to/cam_mic_tray/cam_mic_tray.py
+      Name=On Air
+      Exec=uv run --script /path/to/on_air/on_air.py
 
 ## Files
 
-In `%LOCALAPPDATA%\cam_mic_tray` on Windows, in `~/.local/state/cam_mic_tray` on Linux:
+In `%LOCALAPPDATA%\on_air` on Windows, in `~/.local/state/on_air` on Linux:
 
 | File | Content |
 | --- | --- |
-| `cam_mic_log.csv` | one row per session: `start`, `stop`, `seconds`, `type` (Microphone, Webcam or Screen), `device`, `program` |
+| `on_air_log.csv` | one row per session: `start`, `stop`, `seconds`, `type` (Microphone, Webcam or Screen), `device`, `program` |
 | `settings.json` | the settings |
 | `errors.log` | errors, with their traceback |
 | `alarm.wav` | the alarm's sound, written at the first use; replace it with another WAV file to change it |
@@ -168,7 +175,7 @@ In `%LOCALAPPDATA%\cam_mic_tray` on Windows, in `~/.local/state/cam_mic_tray` on
 | --- | --- | --- |
 | microphone | WASAPI audio sessions in the Active state on every capture device | <ul><li>**PipeWire** (`pw-dump`): the clients with an active link from a microphone node (`Audio/Source`, or `Audio/Source/Virtual` as EasyEffects' microphone). Level meters (`stream.monitor`), paused streams, PipeWire's own loopbacks and a virtual microphone's own chain do not count</li><li>**ALSA**, past the sound server: the capture devices in the `RUNNING` state and their owner (`/proc/asound/card*/pcm*c/sub*/status`)</li><li>**PulseAudio, or without `pw-dump`**: the recording streams (`pactl -f json list source-outputs`); level meters go by the volume control's name, as in GNOME Shell and plasma-pa</li></ul> |
 | webcam | Media Foundation's sensor activity monitor (`MFCreateSensorActivityMonitor`) | <ul><li>processes holding a camera's `/dev/video*` open (`/proc/<pid>/fd`), looked for when inotify reports a device opened or closed, and every 30 seconds</li><li>the clients with an active link from a camera node (`Video/Source`) in PipeWire: Flatpak apps, through the camera portal</li></ul> |
-| screen | <ul><li>**Windows.Graphics.Capture**: the per-user service `CaptureService_<id>` runs while any capture does; the program is the one with a thread started in `GraphicsCapture.dll`</li><li>**Desktop Duplication**: the graphics kernel's list of the processes duplicating each monitor (`D3DKMTEscape`, `D3DKMT_ESCAPE_OUTPUTDUPL_SNAPSHOT`, an idea taken from [ScreenLight](https://github.com/Zephkek/ScreenLight))</li><li>**GDI**: the events of Windows' Win32k provider for each read of the screen, received through a real-time ETW session</li></ul> | <ul><li>**Wayland, any desktop**: the clients with an active link from a video stream published in PipeWire (`Stream/Output/Video`: the screen casts of KWin, Mutter and the wlroots portal). A program connected through the portal is named by the PID it gives itself or, in a Flatpak sandbox, by its app id. Previews (Plasma's taskbar thumbnails, the share dialog) do not count</li><li>**niri and Hyprland**: their event sockets report wlr-screencopy captures (niri with the program's PID)</li><li>**wlr-screencopy, on the other wlroots desktops**: your processes whose program or libraries carry the interface name `zwlr_screencopy_manager_v1` or `zwlr_export_dmabuf_manager_v1`, apart from the compositor and the portal; a VNC server only while a TCP connection is established</li><li>**X11**: the requests that read the screen (GetImage, ShmGetImage, CopyArea from the root window), copied to the light by the RECORD extension, with their process from X-Resource</li></ul> |
+| screen | <ul><li>**Windows.Graphics.Capture**: the per-user service `CaptureService_<id>` runs while any capture does; the program is the one with a thread started in `GraphicsCapture.dll`</li><li>**Desktop Duplication**: the graphics kernel's list of the processes duplicating each monitor (`D3DKMTEscape`, `D3DKMT_ESCAPE_OUTPUTDUPL_SNAPSHOT`, an idea taken from [ScreenLight](https://github.com/Zephkek/ScreenLight))</li><li>**GDI**: the events of Windows' Win32k provider for each read of the screen, received through a real-time ETW session</li><li>**GDI copies of one window**: the graphics kernel's events (DxgKrnl, event 103) logged by each copy, told apart by the reason that the light's own copy of a hidden window of its own logs when it starts, in the same ETW session</li></ul> | <ul><li>**Wayland, any desktop**: the clients with an active link from a video stream published in PipeWire (`Stream/Output/Video`: the screen casts of KWin, Mutter and the wlroots portal). A program connected through the portal is named by the PID it gives itself or, in a Flatpak sandbox, by its app id. Previews (Plasma's taskbar thumbnails, the share dialog) do not count</li><li>**niri and Hyprland**: their event sockets report wlr-screencopy captures (niri with the program's PID)</li><li>**wlr-screencopy, on the other wlroots desktops**: your processes whose program or libraries carry the interface name `zwlr_screencopy_manager_v1` or `zwlr_export_dmabuf_manager_v1`, apart from the compositor and the portal; a VNC server only while a TCP connection is established</li><li>**X11**: the requests that read the screen (GetImage, ShmGetImage, CopyArea from the root window), copied to the light by the RECORD extension, with their process from X-Resource</li></ul> |
 | time without input | `GetLastInputInfo` | GNOME: Mutter's `org.gnome.Mutter.IdleMonitor.GetIdletime` over D-Bus. Other Wayland desktops: the Wayland protocol ext-idle-notify-v1, version 2, which counts only input and not the idle inhibitors that video calls hold. X11: the MIT-SCREEN-SAVER extension |
 | closing a program | `TerminateProcess` | SIGTERM |
 
@@ -185,7 +192,6 @@ date by `pw-dump --monitor`, which prints only what changes. The interface is Qt
   shuts down are not logged.
 - On Linux with PulseAudio instead of PipeWire, level meters are told apart only by name, as
   GNOME and KDE do: another program's meter counts as a program recording.
-- On Windows, Media Foundation may not see every camera driver or virtual camera.
 
 ## License
 

@@ -23,8 +23,7 @@ The light, in the notification area:
     program must keep copying the screen piece by piece (GDI, X11) to count as sharing it (default 3 s);
   - magenta "!": the devices cannot be read (see the error log), so a broken light never
     looks like "all off".
-Menu: Settings, Close the programs using microphone, webcam or screen (as the question's "No"), Open log,
-Quit. A left click opens the settings.
+Menu: Settings, Close programs in use (as the question's "No"), Open log, Quit. A left click opens the settings.
 
 Question (settings: off by default; X minutes without input, 15 offered; Y minutes to answer, default 5;
 Z minutes for "Ask again", default 60): when the mouse and the keyboard have not been used for X minutes
@@ -34,12 +33,13 @@ is turned off while it waits. "Yes" does nothing; "Ask again in Z minutes" makes
 minutes without input instead of X; "No", or no answer before the countdown ends, closes those programs,
 once. Where the desktop cannot tell the idle time (the backend's IDLE_NOTE says why), it never comes.
 
-Files, in %LOCALAPPDATA%\\cam_mic_tray (Windows) or ~/.local/state/cam_mic_tray (Linux):
-cam_mic_log.csv (one row per session, written when it ends), settings.json, errors.log.
+Files, in %LOCALAPPDATA%\\on_air (Windows) or ~/.local/state/on_air (Linux), moved there from the
+folder cam_mic_tray, the project's name until 2026-12-05, at the first start:
+on_air_log.csv (one row per session, written when it ends), settings.json, errors.log.
 How devices are read: backend_windows.py, backend_linux.py.
 
-Run:  uv run --script cam_mic_tray.py   (Windows without a console: uvw run --gui-script ...)
-Test: uv run --script cam_mic_tray.py --selftest
+Run:  uv run --script on_air.py   (Windows without a console: uvw run --gui-script ...)
+Test: uv run --script on_air.py --selftest
 """
 
 import csv
@@ -57,14 +57,16 @@ import traceback
 import wave
 from pathlib import Path
 
-if sys.platform.startswith("linux"):
-    # XWayland: the frame needs absolute positions and stay-on-top, which Wayland gives no window
-    os.environ.setdefault("QT_QPA_PLATFORM", "xcb")
+if sys.platform.startswith("linux") and os.environ.get("DISPLAY"):
+    # XWayland: the frame needs absolute positions and stay-on-top, which Wayland gives no window. Forced: sway and
+    # the other tiling desktops set QT_QPA_PLATFORM=wayland for every program, and would tile the frame's windows
+    os.environ["QT_QPA_PLATFORM"] = "xcb"
 
-from PySide6.QtCore import QLockFile, QPoint, QPointF, QRectF, QSize, Qt, QTimer
+from PySide6.QtCore import qVersion, QByteArray, QLockFile, QPoint, QPointF, QRectF, QSize, Qt, QTimer
 from PySide6.QtGui import QColor, QFont, QGuiApplication, QIcon, QPainter, QPalette, QPen, QPixmap, QPolygon
+from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (QApplication, QCheckBox, QColorDialog, QDialog, QFrame, QHBoxLayout, QLabel, QMenu,
-                               QPushButton, QScrollArea, QSpinBox, QSystemTrayIcon, QToolButton, QVBoxLayout, QWidget)
+                               QPlainTextEdit, QPushButton, QScrollArea, QSpinBox, QSystemTrayIcon, QToolButton, QVBoxLayout, QWidget)
 
 import backend_linux
 
@@ -76,10 +78,10 @@ else:
 DEVICES = {"microphone": "Microphone", "webcam": "Webcam", "screen": "Screen"}
 LABELS = {"microphone": "MIC", "webcam": "CAM", "screen": "SCR"}  # keys of COLOURS and of the tray icons
 COLOURS = {"MIC": "#ff0000", "CAM": "#00a2ff", "SCR": "#ff8c00", "M+C": "#ff00ff"}  # M+C: several devices
-TITLE = "Microphone and webcam light"
+TITLE, VERSION, HOMEPAGE = "On Air", "1.0", "https://github.com/6801318d8d/on_air"
 DIR = (Path(os.environ["LOCALAPPDATA"]) if sys.platform == "win32"
-       else Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state")) / "cam_mic_tray"
-LOG, SETTINGS, ERRORS, ALARM = (DIR / "cam_mic_log.csv", DIR / "settings.json", DIR / "errors.log",
+       else Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state")) / "on_air"
+LOG, SETTINGS, ERRORS, ALARM = (DIR / "on_air_log.csv", DIR / "settings.json", DIR / "errors.log",
                                 DIR / "alarm.wav")
 DEFAULTS = {"ask_after_minutes": None,  # minutes without mouse or keyboard input before the question; None = never
             # off by default: it would close a call listened to for long without touching anything
@@ -113,7 +115,7 @@ def update(open_, current, now, name):
     return [(*open_.pop(key), now, key[0], key[1]) for key in open_.keys() - current]
 
 
-READS = {"GDI", "X11", "Screencopy"}  # screen reads, reported one by one, or screenshots (grim on Hyprland)
+READS = {"GDI", "GDI window copy", "X11", "Screencopy"}  # screen reads, reported one by one, or screenshots (grim on Hyprland)
 
 
 def steady(first, current, now, seconds):
@@ -229,6 +231,31 @@ def icons():
     return {"idle": QIcon(idle), "error": square("!", "#ff00ff", "white"),
             **{(label, phase): QIcon(symbol(label, *colours))
                for label in LABELS.values() for phase, colours in enumerate([("#e00000", "white"), ("#ffd800", "black")])}}
+
+
+# docs/logo.svg, here too so that the script runs alone; the selftest checks that the two agree
+LOGO_SVG = ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><defs>'
+            '<radialGradient id="glow" cx="50%" cy="38%" r="75%"><stop offset="0" stop-color="#ff4b3e"/>'
+            '<stop offset="1" stop-color="#b80000"/></radialGradient></defs>'
+            '<rect x="2" y="14" width="60" height="36" rx="7" fill="#2a2a2a" stroke="#4a4d52" stroke-width="1.2"/>'
+            '<rect x="6" y="18" width="52" height="28" rx="4" fill="url(#glow)"/>'
+            '<path fill="#fff" fill-rule="evenodd" d="M14.75 26H15.15A3.8 3.8 0 0 1 18.95 29.8V34.2A'
+            '3.8 3.8 0 0 1 15.15 38H14.75A3.8 3.8 0 0 1 10.95 34.2V29.8A3.8 3.8 0 0 1 14.75 26ZM14.95 28.8H14.95A'
+            '1.2 1.2 0 0 1 16.15 30V34A1.2 1.2 0 0 1 14.95 35.2H14.95A1.2 1.2 0 0 1 13.75 34V30A'
+            '1.2 1.2 0 0 1 14.95 28.8ZM20.15 38V26H22.95L24.85 32.8V26H27.65V38H24.85L22.95 31.2V38ZM32.05 38L'
+            '35.1 26H37.4L40.45 38H37.65L37.1 35.4H35.4L34.85 38ZM35.15 33.6H37.35L36.25 29.2ZM41.65 26H44.45V38H'
+            '41.65ZM45.65 38V26H49.25A3.7 3.7 0 0 1 49.25 33.4H48.45V38ZM48.45 28.5V30.9H49.15A'
+            '1.2 1.2 0 0 0 49.15 28.5Z"/><path fill="#fff" d="M48.75 33.1H51.25L53.05 38H50.25Z"/></svg>')
+
+
+def logo(size=64):
+    """The project's logo, the windows' icon: an ON AIR sign."""
+    pm = QPixmap(size, size)
+    pm.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pm)
+    QSvgRenderer(QByteArray(LOGO_SVG.encode())).render(p)
+    p.end()
+    return QIcon(pm)
 
 
 def symbol(label, bg, fg, radius=0):
@@ -596,6 +623,61 @@ class SettingsDialog(QDialog):
                 "screen_read_seconds": self.read_seconds.value()}
 
 
+class AboutDialog(QDialog):
+    """Logo, name, version, what it does, the project's page, copyright, the license and what it is built with."""
+
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("About " + TITLE)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(28, 24, 28, 20)
+        layout.setSpacing(6)
+        picture = logo(192).pixmap(192, 192)
+        picture.setDevicePixelRatio(2)  # 96 px, sharp at 200% scaling
+        icon = QLabel()
+        icon.setPixmap(picture)
+        layout.addWidget(icon, alignment=Qt.AlignmentFlag.AlignHCenter)
+        for label in (text(TITLE, 8, bold=True), text(f"Version {VERSION}", -1, secondary=True)):
+            label.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+            layout.addWidget(label)
+        layout.addSpacing(12)
+        layout.addWidget(text("A light that tells you, in a way you cannot miss, when a program is using your "
+                              "microphone or your webcam, or sharing your screen."))
+        page = text(f'<a href="{HOMEPAGE}">{HOMEPAGE.removeprefix("https://")}</a>')
+        page.setOpenExternalLinks(True)
+        layout.addWidget(page)
+        layout.addSpacing(12)
+        layout.addWidget(text("Copyright \u00a9 2026 6801318d8d. Released under the MIT License: free to use, copy, "
+                              "change and share, without any warranty."))
+        parts = "pycaw and comtypes (MIT)" if sys.platform == "win32" else "python-xlib (LGPL-2.1)"
+        layout.addWidget(text(f"Built with Python {sys.version.split()[0]}, Qt {qVersion()} through PySide6 "
+                              f"(LGPL-3.0), and {parts}. The way Desktop Duplication captures are found comes from "
+                              '<a href="https://github.com/Zephkek/ScreenLight">ScreenLight</a>.', -1, secondary=True))
+        layout.itemAt(layout.count() - 1).widget().setOpenExternalLinks(True)
+        self.license_text = QPlainTextEdit(readOnly=True, visible=False, minimumHeight=220)
+        footer, close = QHBoxLayout(), QPushButton("Close", default=True)
+        if (license_file := Path(__file__).with_name("LICENSE")).exists():
+            self.license_text.setPlainText(license_file.read_text(encoding="utf-8"))
+            show = QPushButton("License", checkable=True, autoDefault=False)
+            show.toggled.connect(self.license_text.setVisible)
+            show.toggled.connect(lambda: QTimer.singleShot(0, self.fit))
+            footer.addWidget(show)
+        else:  # the script copied alone
+            footer.addWidget(link := text(f'<a href="{HOMEPAGE}/blob/master/LICENSE">License</a>'))
+            link.setOpenExternalLinks(True)
+        layout.addWidget(self.license_text)
+        footer.addStretch(1)
+        close.clicked.connect(self.accept)
+        footer.addWidget(close)
+        layout.addSpacing(8)
+        layout.addLayout(footer)
+        self.setFixedWidth(460)
+        self.fit()
+
+    def fit(self):  # the height the wrapped text needs at this width: adjustSize() measures it narrower
+        self.resize(self.width(), self.heightForWidth(self.width()))
+
+
 class Question(QDialog):
     """"Do you still need them?", above every window, without taking the keyboard and without a close button:
     only an answer, or the end of the countdown, ends it."""
@@ -645,15 +727,16 @@ class Light:
         self.snooze = None   # minutes without input before the next question, after "Ask again in Z minutes"
         self.next_alarm = None
         self.reads = {}      # screen reads (GDI, X11) -> since when, monotonic
-        self.tick, self.shown, self.last_error, self.dialog = 0, None, None, None
+        self.tick, self.shown, self.last_error, self.dialog, self.about = 0, None, None, None, None
         self.tray = QSystemTrayIcon(self.icons["idle"])
         self.tray.setToolTip(TITLE)  # the first tooltip also finds our entry in NotifyIconSettings (Windows)
         menu = QMenu()
         menu.addAction("Settings...", self.show_settings)
-        self.close_action = menu.addAction("Close the programs using microphone, webcam or screen", self.close_programs)
+        self.close_action = menu.addAction("Close programs in use", self.close_programs)
         self.close_action.setEnabled(False)
         menu.addAction("Open log", open_log)
         menu.addSeparator()
+        menu.addAction("About...", self.show_about)
         menu.addAction("Quit", self.quit)
         self.menu = menu
         self.tray.setContextMenu(menu)
@@ -696,7 +779,8 @@ class Light:
                 self.answer("no")
             else:
                 self.question.show_state(using, left)
-        elif minutes and live and (idle := backend.idle_seconds()) is not None and idle >= minutes * 60:
+        elif (minutes and live and (backend.idle_seconds() or 0) >= minutes * 60
+              and (backend.idle_seconds(fresh=True) or 0) >= minutes * 60):  # a touch since the last read cancels it
             self.ask(minutes, now, using)
         tip = "; ".join(f"{name}: {', '.join(DEVICES[k] for k in kinds_)}" for name, kinds_ in using)
         if top:
@@ -705,7 +789,8 @@ class Light:
             self.tray.setIcon(self.icons["idle"])
         self.shown = "on" if top else "idle"
         self.close_action.setEnabled(bool(live))
-        if (tip := tip[:120] or TITLE) != self.tray.toolTip():  # Windows caps tray tooltips at 127 characters
+        tip = f"{TITLE}\n{tip}" if tip else f"{TITLE}: nothing in use"  # the light's name, then who uses what
+        if (tip := tip[:120]) != self.tray.toolTip():  # Windows caps tray tooltips at 127 characters
             self.tray.setToolTip(tip)
         s = self.settings
         colours = {**COLOURS, **s["frame_colours"]}
@@ -757,6 +842,14 @@ class Light:
         self.dialog.show()
         self.dialog.raise_()
         self.dialog.activateWindow()
+
+    def show_about(self):
+        if not self.about:
+            self.about = AboutDialog()
+            self.about.finished.connect(lambda: QTimer.singleShot(0, lambda: setattr(self, "about", None)))
+        self.about.show()
+        self.about.raise_()
+        self.about.activateWindow()
 
     def apply_settings(self, values):
         self.settings.update(values)
@@ -914,6 +1007,21 @@ def selftest():
         assert "In the group" in member[0] and not member[2] and "Added" in added[0] and not added[2]
         assert refused[2] and refused[1].startswith("You refused") and "runs as administrator" in admin[1] and admin[2]
         assert gdi_state(True, False, None, "refused (error 8)")[1] == "refused (error 8)"  # the session's own error
+        import ctypes
+
+        def record(event, pid, tid, reason, provider=backend.DXGKRNL):  # an EVENT_RECORD built in memory, and its data
+            data, rec = ctypes.c_ulong(reason), ctypes.create_string_buffer(112)
+            struct.pack_into("<IIQ16sH", rec, 8, tid, pid, 123, bytes(provider), event)  # EventHeader
+            struct.pack_into("<HxxxxxxxxQ", rec, 86, 4, ctypes.addressof(data))  # UserDataLength, UserData
+            backend._on_event(ctypes.addressof(rec))
+        backend.COPY_REASON, backend._copy["thread"] = 0x18, 7
+        record(103, 4242, 1, 0x18)  # another program copies a window: listed
+        record(103, 4343, 1, 0x40)  # another Reason, or event 103 of another provider: not
+        record(103, 4444, 1, 0x18, backend.WIN32K)
+        record(103, os.getpid(), 7, 0x18)  # our own read while learning: its Reason and time stamp kept, not listed
+        assert backend.gdi_readers(backend.COPIES, time.monotonic()) == {4242} and backend._copy["seen"] == [(123, 0x18)]
+        backend.COPIES.clear(), backend._copy.update(thread=None, seen=[])
+        backend.COPY_REASON = None  # start() learns it
     first, mic, read = {}, ("microphone", "Mic", 1), ("screen", "GDI", 2)
     assert steady(first, {mic, read}, 10.0, 3) == {mic}  # a screen read counts only once it keeps going...
     assert steady(first, {mic, read}, 12.9, 3) == {mic}
@@ -965,6 +1073,11 @@ def selftest():
         assert closed == [4321] and light.question is None
     finally:
         backend.close_program = close_program
+    about = AboutDialog()  # the license's full text comes from the LICENSE file next to the script
+    assert about.license_text.toPlainText().startswith("MIT License") and not logo(96).isNull()
+    if (svg := Path(__file__).parent / "docs" / "logo.svg").exists():  # the README's logo is the windows' icon
+        assert svg.read_text(encoding="utf-8") == LOGO_SVG
+    about.deleteLater()
     a, b = socket.socketpair()  # Wayland: the globals a compositor announces, and the idle request we send
     with a, b:
         b.sendall(backend_linux._wl(2, 0, 1, "wl_compositor", 6) + backend_linux._wl(2, 0, 7, "wl_seat", 9)
@@ -991,7 +1104,18 @@ if __name__ == "__main__":
         sys.exit()
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)  # closing the settings must not end the light
+    app.setWindowIcon(logo())
     DIR.mkdir(parents=True, exist_ok=True)
+    if (old := DIR.with_name("cam_mic_tray")).is_dir():  # the name until 2026-12-05: its files move here, over
+        for f in old.iterdir():                          # the defaults a selftest may have written first
+            try:
+                f.replace(LOG if f.name == "cam_mic_log.csv" else DIR / f.name)
+            except OSError:  # an old light still running: what it holds stays there
+                pass
+        try:
+            old.rmdir()
+        except OSError:
+            pass
     lock = QLockFile(str(DIR / "instance.lock"))
     if not lock.tryLock(0):  # one light, one log writer
         sys.exit()

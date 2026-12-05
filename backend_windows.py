@@ -11,17 +11,23 @@ October 2026 cumulative updates of Windows 11 (also thewh1teagle/vibe issue #170
 not used. Its privacy toggle ("Value" = "Deny") is not used either: set in the registry, it
 neither stopped a running stream nor blocked a new one.
 
-Screen sharing, three ways:
+Screen sharing, four ways:
   - Windows.Graphics.Capture (the Snipping Tool, OBS, Chrome's and Edge's sharing) runs the
     per-user service CaptureService_<LUID> while any program captures the screen or a window;
     the programs capturing are those with a thread started inside GraphicsCapture.dll;
   - DXGI Desktop Duplication (Firefox's and Teams' screen sharing, OBS's display capture, ffmpeg
     ddagrab): the graphics kernel lists the processes duplicating each output in its
     output-duplication snapshot (D3DKMTEscape, D3DKMT_ESCAPE_OUTPUTDUPL_SNAPSHOT, d3dkmthk.h);
-  - GDI (BitBlt from the screen, PrintWindow, ffmpeg gdigrab, .NET CopyFromScreen; not a BitBlt from a
-    window's own DC, as OBS's window capture does, which logs nothing): each read logs a Win32k
+  - GDI (BitBlt from the screen, PrintWindow, ffmpeg gdigrab, .NET CopyFromScreen): each read logs a Win32k
     ETW event (provider Microsoft-Windows-Win32k, event 1) whose Type field is the one our own
-    1-pixel read logs at start. Reading those events takes an ETW session, which Windows allows
+    1-pixel read logs at start;
+  - GDI copies of a window's image (BitBlt or GetPixel from the window's DC, as OBS's window capture
+    does with its BitBlt method), which Win32k does not log: the copying thread waits for the graphics
+    kernel, which logs it (provider Microsoft-Windows-DxgKrnl, event 103 BlockThread) with the Reason
+    our own 1-pixel read of a cloaked window of ours logs at start. A program copying its own window
+    logs it too (Excel, now and then): like every screen read, it counts only once it keeps going.
+    Windows that have no GDI image (Chromium's, Electron's) copy black and log nothing.
+    Reading those events takes an ETW session, which Windows allows
     to administrators and to members of the Performance Log Users group; for anyone else GDI
     reads are not seen (WARNING says so). join_perf_log_users() adds the account to the group,
     through Windows' administrator prompt; it counts from the next sign-in.
@@ -122,8 +128,14 @@ gdi32.D3DKMTOpenAdapterFromGdiDisplayName.argtypes = [POINTER(OPENADAPTER)]
 gdi32.D3DKMTEscape.argtypes = [POINTER(ESCAPE)]
 gdi32.D3DKMTCloseAdapter.argtypes = [POINTER(UINT)]
 gdi32.D3DKMTOpenAdapterFromGdiDisplayName.restype = gdi32.D3DKMTEscape.restype = gdi32.D3DKMTCloseAdapter.restype = LONG
-user32.GetDC.restype = HANDLE
-user32.GetDC.argtypes = [HANDLE]
+user32.GetDC.restype = user32.CreateWindowExW.restype = HANDLE
+user32.GetDC.argtypes = user32.DestroyWindow.argtypes = [HANDLE]
+user32.CreateWindowExW.argtypes = [DWORD, LPCWSTR, LPCWSTR, DWORD, c_int, c_int, c_int, c_int, HANDLE, HANDLE, HANDLE,
+                                   c_void_p]
+user32.ShowWindow.argtypes = [HANDLE, c_int]
+dwmapi = ctypes.WinDLL("dwmapi")
+dwmapi.DwmSetWindowAttribute.argtypes = [HANDLE, DWORD, c_void_p, DWORD]
+dwmapi.DwmSetWindowAttribute.restype = LONG
 user32.ReleaseDC.argtypes = [HANDLE, HANDLE]
 gdi32.GetPixel.argtypes = [HANDLE, c_int, c_int]
 
@@ -263,6 +275,8 @@ def start():
         atexit.register(_gdi_stop)  # a session left running would keep Win32k logging for nobody
         threading.Thread(target=_watch_gdi, daemon=True).start()
         threading.Thread(target=_calibrate, daemon=True).start()
+        if why := _learn_copy():  # here, not in a thread: WARNING must be set when start() returns
+            WARNING = f"GDI copies of a window's image (OBS's window capture, BitBlt method) are not seen: {why}."
 
 
 SCREENS = frozenset()  # {("screen", "Windows.Graphics.Capture", pid)}; pid 0: a capture whose program cannot be read
@@ -387,11 +401,16 @@ def _duplicators():
 
 
 WIN32K = GUID("{8c416c79-d49b-4f01-a467-e56d3aa8234c}")  # Microsoft-Windows-Win32k
-GDI_SESSION, GDI_SECONDS = "cam_mic_tray", 2  # a program is listed this long after its latest read (ETW: ~1 s late)
+DXGKRNL = GUID("{802ec45a-1e99-4b83-9920-87c98277ba9d}")  # Microsoft-Windows-DxgKrnl
+_DXGKRNL = bytes(DXGKRNL)  # as EVENT_RECORD.EventHeader.ProviderId holds it
+GDI_SESSION, GDI_SECONDS = "on_air", 2  # a program is listed this long after its latest read (ETW: ~1 s late)
 # (gdigrab at 10 fps logs ~3 reads a second; ETW delivers them 1-2 s late)
 GDI_READS = {}  # pid -> time.monotonic() of its latest GDI read of the screen
 GDI_CODE = None  # the Type field a GDI read of the screen logs, learned from our own read
 WARNING = None  # why GDI reads are not seen, when they are not; the light logs it once
+COPIES = {}  # pid -> time.monotonic() of its latest GDI copy of a window's image
+COPY_REASON = None  # the BlockThread Reason a GDI copy of a window logs, learned from our own read
+_copy = {"error": 0, "thread": None, "seen": [], "session": None}  # error: enabling DxgKrnl; thread, seen: learning
 _TYPE = PROPERTY("Type", 0xFFFFFFFF, 0)
 
 
@@ -405,11 +424,28 @@ def gdi_readers(reads, now):
     return {pid for pid, at in list(reads.items()) if now - at < GDI_SECONDS}
 
 
+def _on_copy(record, pid):
+    """A DxgKrnl BlockThread event: a thread waited for the graphics kernel, for the Reason in its data."""
+    data = c_void_p.from_address(record + 96).value  # EVENT_RECORD.UserData
+    if not data or USHORT.from_address(record + 86).value < 4:  # UserDataLength
+        return
+    reason = ULONG.from_address(data).value
+    if pid != os.getpid():
+        if reason == COPY_REASON:
+            COPIES[pid] = time.monotonic()
+    elif ULONG.from_address(record + 8).value == _copy["thread"]:  # EventHeader.ThreadId: _learn_copy's read
+        _copy["seen"].append((c_uint64.from_address(record + 16).value, reason))  # EventHeader.TimeStamp, FILETIME
+
+
 @ctypes.WINFUNCTYPE(None, c_void_p)
 def _on_event(record):
-    """ETW calls this for each Win32k event: keep it cheap."""
+    """ETW calls this for each Win32k event 1 and DxgKrnl event 103: keep it cheap."""
     global GDI_CODE
-    if USHORT.from_address(record + 40).value != 1:  # EVENT_RECORD.EventHeader.EventDescriptor.Id
+    if (event := USHORT.from_address(record + 40).value) == 103:  # EVENT_RECORD.EventHeader.EventDescriptor.Id
+        if ctypes.string_at(record + 24, 16) == _DXGKRNL:  # EventHeader.ProviderId
+            _on_copy(record, ULONG.from_address(record + 12).value)
+        return
+    if event != 1:
         return
     value = c_uint64()
     if tdh.TdhGetProperty(record, 0, None, 1, byref(_TYPE), 8, byref(value)):
@@ -430,6 +466,7 @@ def _trace_properties():
 def _gdi_start():
     """Start our ETW session on Win32k's events, stopping one a crash left; the Windows error code, 0 if started."""
     handle = c_uint64()
+    advapi32.ControlTraceW(0, "cam_mic_tray", byref(_trace_properties()), 1)  # the old name, if a killed run left it
     if (err := advapi32.StartTraceW(byref(handle), GDI_SESSION, byref(_trace_properties()))) == 183:  # already exists
         advapi32.ControlTraceW(0, GDI_SESSION, byref(_trace_properties()), 1)  # EVENT_TRACE_CONTROL_STOP
         err = advapi32.StartTraceW(byref(handle), GDI_SESSION, byref(_trace_properties()))
@@ -439,9 +476,16 @@ def _gdi_start():
     only = FILTER(ctypes.addressof(ids), ctypes.sizeof(ids), 0x80000200)  # EVENT_FILTER_TYPE_EVENT_ID
     for params in (TRACE_PARAMETERS(version=2, filter=ctypes.addressof(only), filters=1), None):  # None: no filter
         if not (err := advapi32.EnableTraceEx2(handle, byref(WIN32K), 1, 5, 0x1400, 0, 0, params)):
-            return 0  # ENABLE_PROVIDER, verbose, keywords window update (0x1000) and audit (0x400)
-    _gdi_stop()
-    return err
+            break  # ENABLE_PROVIDER, verbose, keywords window update (0x1000) and audit (0x400)
+    else:
+        _gdi_stop()
+        return err
+    _copy["session"] = handle.value
+    if _copy["error"] is not None:  # None: turned off, our own copy was not seen
+        ids.id = 103  # only BlockThread: DxgKrnl's Base keyword writes thousands of events a second
+        _copy["error"] = advapi32.EnableTraceEx2(handle, byref(DXGKRNL), 1, 5, 0x1, 0, 0,
+                                                 TRACE_PARAMETERS(version=2, filter=ctypes.addressof(only), filters=1))
+    return 0
 
 
 def _gdi_stop():
@@ -458,6 +502,44 @@ def _watch_gdi():
             advapi32.CloseTrace(handle)
         time.sleep(5)
         _gdi_start()
+
+
+def _now():
+    t = c_uint64()
+    kernel32.GetSystemTimePreciseAsFileTime(byref(t))
+    return t.value  # FILETIME, as ETW stamps our events
+
+
+def _learn_copy():
+    """Read one pixel of a cloaked window of our own (never drawn on the screen, destroyed at once) until _on_copy has
+    seen which Reason such a read logs; the reason why copies of windows are not seen, or None."""
+    global COPY_REASON
+    if _copy["error"]:
+        return f"Windows refused the graphics kernel's events (error {_copy['error']})"
+    _copy["thread"] = kernel32.GetCurrentThreadId()
+    for _ in range(2):
+        # WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, WS_POPUP; cloaked (DWMWA_CLOAK): shown to GDI, never on the screen
+        hwnd = user32.CreateWindowExW(0x08000080, "STATIC", None, 0x80000000, 0, 0, 8, 8, None, None, None, None)
+        cloak = BOOL(1)
+        if not hwnd or dwmapi.DwmSetWindowAttribute(hwnd, 13, byref(cloak), 4):
+            if hwnd:
+                user32.DestroyWindow(hwnd)
+            return "a cloaked window could not be made to calibrate"
+        user32.ShowWindow(hwnd, 4)  # SW_SHOWNOACTIVATE: only a shown window has the image GDI reads
+        dc = user32.GetDC(hwnd)
+        start = _now()
+        gdi32.GetPixel(dc, 0, 0)
+        end = _now()
+        user32.ReleaseDC(hwnd, dc)
+        user32.DestroyWindow(hwnd)
+        for _ in range(30):  # ETW delivers within ~1 s
+            time.sleep(0.1)
+            if reasons := [r for t, r in sorted(_copy["seen"]) if start - 10_000 <= t <= end + 10_000]:  # +-1 ms
+                COPY_REASON, _copy["thread"] = reasons[0], None
+                return None
+    _copy["thread"], _copy["error"] = None, None  # off: also when _watch_gdi starts the session again
+    advapi32.EnableTraceEx2(_copy["session"], byref(DXGKRNL), 0, 0, 0, 0, 0, None)  # 0: DISABLE_PROVIDER
+    return "our own copy of a window was not seen in 6 seconds"
 
 
 def _calibrate():
@@ -560,7 +642,9 @@ def sessions():
     if _screen_error:
         raise RuntimeError("screen capture watch: " + _screen_error)
     out = set(CAMS) | SCREENS | {("screen", "Desktop Duplication", pid) for pid in _duplicators()}
-    out |= {("screen", "GDI", pid) for pid in gdi_readers(GDI_READS, time.monotonic())}
+    now = time.monotonic()
+    out |= {("screen", "GDI", pid) for pid in gdi_readers(GDI_READS, now)}
+    out |= {("screen", "GDI window copy", pid) for pid in gdi_readers(COPIES, now)}
     for dev in _capture_endpoints():
         dev_id = dev.GetId()
         if dev_id not in _mic_names:
@@ -587,7 +671,7 @@ def program(pid):
         kernel32.CloseHandle(h)
 
 
-def idle_seconds():
+def idle_seconds(fresh=True):  # always read now: one call, no process to start
     """Seconds since the last mouse, keyboard or touch input in this session."""
     info = LASTINPUTINFO(ctypes.sizeof(LASTINPUTINFO))
     if not user32.GetLastInputInfo(byref(info)):
