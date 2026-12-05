@@ -1,7 +1,12 @@
 """Windows: who uses a microphone or a camera, and how long the mouse and the keyboard have been idle.
 
 Microphones: the WASAPI audio sessions of every active capture endpoint; a session in the
-Active state is a process recording from that microphone (muted or not).
+Active state is a process recording from that microphone (muted or not). Recordings through
+kernel streaming (WDM-KS: PortAudio's WDM-KS, ASIO4ALL) bypass the audio engine and its
+sessions: the program opens a pin of the sound card's driver itself. That pin is a handle in the
+program, which this account can list and copy: a pin in the RUN state on an audio capture
+filter's device, while the program's own handle on that filter shows a capture pin open, is a
+recording (programs run as administrator or by another user cannot be read).
 Cameras: Media Foundation's sensor activity monitor (MFCreateSensorActivityMonitor), which
 reports every process streaming from a camera.
 
@@ -39,6 +44,7 @@ keeping the screen awake (SetThreadExecutionState, as video calls do) does not r
 import atexit
 import base64
 import ctypes
+import msvcrt
 import os
 import signal
 import threading
@@ -268,6 +274,7 @@ def start():
     monitor.Start()
     _monitor = watcher, monitor
     threading.Thread(target=_watch_screen, daemon=True).start()
+    threading.Thread(target=_watch_ks, daemon=True).start()
     if err := _gdi_start():
         WARNING = (f"GDI screen captures (BitBlt, ffmpeg gdigrab) are not seen: Windows refused the ETW session (error {err})"
                    + ("; join the Performance Log Users group, then sign out and in." if err == 5 else "."))
@@ -628,6 +635,228 @@ def join_perf_log_users(hwnd=None):
     JOINED = code.value
 
 
+KS = frozenset()  # {("microphone", device name, pid)}: the kernel-streaming recordings of the latest scan
+KS_SECONDS = 2  # between scans; one takes 0.1-0.3 s
+_ks_error = None
+_ks_hung = set()  # pids whose handles kept a scan waiting: not read again
+_file_type = None  # the ObjectTypeIndex of File objects in handle tables
+_KS_CAPTURE, _KS_AUDIO = GUID("{65E8773D-8F56-11D0-A3B9-00A0C9223196}"), GUID("{6994AD04-93EF-11D0-A3CC-00A0C9223196}")
+_KS_PIN, _KS_CONNECTION = GUID("{8C134960-51AD-11CF-878A-94F801C10000}"), GUID("{1D58C920-AC9B-11CF-A5D6-28DB04C10000}")
+
+
+class KSPROPERTY(ctypes.Structure):
+    _fields_ = [("set", GUID), ("id", ULONG), ("flags", ULONG)]
+
+
+class KSP_PIN(ctypes.Structure):
+    _fields_ = [("property", KSPROPERTY), ("pin", ULONG), ("reserved", ULONG)]
+
+
+class OVERLAPPED(ctypes.Structure):
+    _fields_ = [("internal", ctypes.c_size_t), ("internal_high", ctypes.c_size_t), ("offset", DWORD),
+                ("offset_high", DWORD), ("event", HANDLE)]
+
+
+class HANDLE_ENTRY(ctypes.Structure):  # PROCESS_HANDLE_TABLE_ENTRY_INFO
+    _fields_ = [("value", HANDLE), ("handle_count", ctypes.c_size_t), ("pointer_count", ctypes.c_size_t),
+                ("access", ULONG), ("type_index", ULONG), ("attributes", ULONG), ("reserved", ULONG)]
+
+
+class IO_STATUS_BLOCK(ctypes.Structure):
+    _fields_ = [("status", c_void_p), ("information", ctypes.c_size_t)]
+
+
+class DEVPROPKEY(ctypes.Structure):
+    _fields_ = [("fmtid", GUID), ("pid", ULONG)]
+
+
+_IF_NAME = DEVPROPKEY(GUID("{026e516e-b814-414b-83cd-856d6fef4822}"), 2)  # DEVPKEY_DeviceInterface_FriendlyName
+_INSTANCE = DEVPROPKEY(GUID("{78c34fc8-104a-4aca-9ea4-524d52996e57}"), 256)  # DEVPKEY_Device_InstanceId
+_DEV_NAME = DEVPROPKEY(GUID("{a45c254e-df1c-4efd-8020-67d146a850e0}"), 14)  # DEVPKEY_Device_FriendlyName
+_DEV_DESC = DEVPROPKEY(GUID("{a45c254e-df1c-4efd-8020-67d146a850e0}"), 2)  # DEVPKEY_Device_DeviceDesc
+cfgmgr32 = ctypes.WinDLL("cfgmgr32")
+ntdll.NtQueryInformationProcess.argtypes = ntdll.NtQueryObject.argtypes = [HANDLE, ULONG, c_void_p, ULONG, POINTER(ULONG)]
+ntdll.NtQueryVolumeInformationFile.argtypes = [HANDLE, POINTER(IO_STATUS_BLOCK), c_void_p, ULONG, ULONG]
+ntdll.NtQueryInformationProcess.restype = ntdll.NtQueryObject.restype = ntdll.NtQueryVolumeInformationFile.restype = LONG
+kernel32.DuplicateHandle.argtypes = [HANDLE, HANDLE, HANDLE, POINTER(HANDLE), DWORD, BOOL, DWORD]
+kernel32.DeviceIoControl.argtypes = [HANDLE, DWORD, c_void_p, DWORD, c_void_p, DWORD, POINTER(DWORD), POINTER(OVERLAPPED)]
+kernel32.CreateEventW.restype = HANDLE
+kernel32.GetOverlappedResult.argtypes = [HANDLE, POINTER(OVERLAPPED), POINTER(DWORD), BOOL]
+kernel32.CancelIoEx.argtypes = [HANDLE, POINTER(OVERLAPPED)]
+kernel32.QueryDosDeviceW.argtypes = [LPCWSTR, LPWSTR, DWORD]
+
+
+def _ks_number(h, prop, size=4, index=0):
+    """A ULONG of an IOCTL_KS_PROPERTY get on handle h (the index-th, of size bytes), or None; a driver that takes over
+    a second is cancelled."""
+    out, got, ov = ctypes.create_string_buffer(size), DWORD(), OVERLAPPED()
+    ov.event = kernel32.CreateEventW(None, True, False, None)
+    try:
+        ok = kernel32.DeviceIoControl(h, 0x2F0003, byref(prop), ctypes.sizeof(prop), out, size, byref(got), byref(ov))
+        if not ok and ctypes.get_last_error() == 997:  # ERROR_IO_PENDING
+            if kernel32.WaitForSingleObject(ov.event, 1000):
+                kernel32.CancelIoEx(h, byref(ov))
+            ok = kernel32.GetOverlappedResult(h, byref(ov), byref(got), True)
+        end = 4 * index + 4
+        return int.from_bytes(out.raw[end - 4:end], "little") if ok and got.value >= end else None
+    finally:
+        kernel32.CloseHandle(ov.event)
+
+
+def _pin_number(h, prop_id, pin, size=4, index=0):  # KSPROPERTY_PIN_*, GET
+    return _ks_number(h, KSP_PIN(KSPROPERTY(_KS_PIN, prop_id, 1), pin, 0), size, index)
+
+
+def capture_pin_open(pins):
+    """Whether a filter has a capture pin open: of its pin factories, as (dataflow, communication, current instances),
+    one whose data flows out of the filter (KSPIN_DATAFLOW_OUT = 2) to a client (KSPIN_COMMUNICATION_SINK = 1 or
+    BOTH = 3) with an instance."""
+    return any(flow == 2 and comm in (1, 3) and current for flow, comm, current in pins)
+
+
+def _filter_pins(h):
+    """(dataflow, communication, current instances) of each pin factory of the filter handle h."""
+    return [(_pin_number(h, 2, pin), _pin_number(h, 7, pin), _pin_number(h, 0, pin, 8, 1))  # DATAFLOW, COMMUNICATION,
+            for pin in range(min(_pin_number(h, 1, 0) or 0, 64))]                         # CINSTANCES; of CTYPES
+
+
+def _handles(process):
+    """The handle table of a process (NtQueryInformationProcess, ProcessHandleInformation), or []."""
+    size = 0x8000
+    while size < 1 << 26:
+        buf, need = ctypes.create_string_buffer(size), ULONG()
+        status = ntdll.NtQueryInformationProcess(process, 51, buf, size, byref(need))
+        if status == -0x3FFFFFFC:  # STATUS_INFO_LENGTH_MISMATCH
+            size = max(size * 2, need.value + 0x1000)
+            continue
+        if status:
+            return []
+        return list((HANDLE_ENTRY * ctypes.c_size_t.from_buffer(buf).value).from_buffer(buf, 2 * ctypes.sizeof(c_void_p)))
+    return []
+
+
+def _duplicate(process, value):
+    copy = HANDLE()
+    return copy if kernel32.DuplicateHandle(process, value, kernel32.GetCurrentProcess(), byref(copy), 0, False, 2) else None
+
+
+def _ks_device(h):
+    """The NT name of the device the file handle h is open on, if a kernel-streaming or sound device (else None)."""
+    io, info = IO_STATUS_BLOCK(), (ULONG * 2)()
+    if ntdll.NtQueryVolumeInformationFile(h, byref(io), info, 8, 4) or info[0] not in (0x1D, 0x22, 0x2F):
+        return None  # FileFsDeviceInformation; FILE_DEVICE_SOUND, _UNKNOWN (USB audio), _KS
+    buf = ctypes.create_string_buffer(0x1000)
+    if ntdll.NtQueryObject(h, 1, buf, 0x1000, None):  # ObjectNameInformation: a UNICODE_STRING, then its text
+        return None
+    length, text = ctypes.c_ushort.from_buffer(buf).value, c_void_p.from_buffer(buf, 8).value
+    return ctypes.wstring_at(text, length // 2) if text else None
+
+
+def _interfaces(category):
+    size = ULONG()
+    cfgmgr32.CM_Get_Device_Interface_List_SizeW(byref(size), byref(category), None, 0)
+    buf = create_unicode_buffer(size.value + 1)
+    if cfgmgr32.CM_Get_Device_Interface_ListW(byref(category), None, buf, size.value + 1, 0):
+        return []
+    return [path for path in buf[:size.value].split("\0") if path]
+
+
+def _text(get, *args):
+    kind, size, buf = ULONG(), ULONG(2048), ctypes.create_string_buffer(2048)
+    return None if get(*args, byref(kind), buf, byref(size), 0) else ctypes.wstring_at(buf)
+
+
+def _ks_devices():
+    """NT device name -> friendly name, for the devices of the audio capture filters (in KSCATEGORY_CAPTURE and in
+    KSCATEGORY_AUDIO: a webcam's filter is a capture one too): the filter's name if the device's filters have one
+    name, else the device's."""
+    def filter_of(path):  # the path holds the category's GUID: \\?\<device instance>#{category}\<reference>
+        return path.lower().split("#{")[0] + path.lower().rsplit("}", 1)[-1]
+
+    audio, target, names, paths = {filter_of(p) for p in _interfaces(_KS_AUDIO)}, create_unicode_buffer(1024), {}, {}
+    for path in _interfaces(_KS_CAPTURE):
+        if filter_of(path) in audio and kernel32.QueryDosDeviceW(path[4:].split("\\")[0], target, 1024):
+            names.setdefault(target.value, set()).add(_text(cfgmgr32.CM_Get_Device_Interface_PropertyW, path, byref(_IF_NAME)))
+            paths.setdefault(target.value, path)
+    out = {}
+    for dev, found in names.items():
+        node = DWORD()
+        instance = _text(cfgmgr32.CM_Get_Device_Interface_PropertyW, paths[dev], byref(_INSTANCE))
+        own = (instance and not cfgmgr32.CM_Locate_DevNodeW(byref(node), instance, 0)
+               and (_text(cfgmgr32.CM_Get_DevNode_PropertyW, node, byref(_DEV_NAME))
+                    or _text(cfgmgr32.CM_Get_DevNode_PropertyW, node, byref(_DEV_DESC))))
+        out[dev] = (found.pop() if len(found) == 1 and None not in found else own) or "a sound card (kernel streaming)"
+    return out
+
+
+def _file_type_index():
+    with open(__file__, "rb") as f:
+        mine = msvcrt.get_osfhandle(f.fileno())
+        return next((e.type_index for e in _handles(kernel32.GetCurrentProcess()) if e.value == mine), None)
+
+
+def _process_ks(pid, devices):
+    """The devices on which process pid has a kernel-streaming pin running (KSPROPERTY_CONNECTION_STATE = KSSTATE_RUN)
+    while one of its filter handles on the same device (where that property fails) shows a capture pin open."""
+    running, capturing = set(), set()
+    if process := kernel32.OpenProcess(0x0440, False, pid):  # QUERY_INFORMATION | DUP_HANDLE
+        try:
+            for e in _handles(process):
+                if e.type_index == _file_type and (h := _duplicate(process, e.value)):
+                    try:
+                        if (dev := _ks_device(h)) in devices:
+                            if (state := _ks_number(h, KSPROPERTY(_KS_CONNECTION, 0, 1))) == 3:
+                                running.add(dev)
+                            elif state is None and capture_pin_open(_filter_pins(h)):
+                                capturing.add(dev)
+                    finally:
+                        kernel32.CloseHandle(h)
+        finally:
+            kernel32.CloseHandle(process)
+    return running & capturing
+
+
+def _ks_scan(now):
+    """{("microphone", device name, pid)}: the kernel-streaming recordings of the processes this account can read;
+    now["pid"] is the process being read."""
+    global _file_type
+    if _file_type is None:
+        _file_type = _file_type_index()
+    devices, found, pids, got = _ks_devices(), set(), (DWORD * 8192)(), DWORD()
+    psapi.EnumProcesses(pids, ctypes.sizeof(pids), byref(got))
+    for pid in pids[:got.value // 4]:
+        if pid not in (0, os.getpid()) and pid not in _ks_hung:
+            now["pid"] = pid
+            found |= {("microphone", devices[dev], pid) for dev in _process_ks(pid, devices)}
+    return found
+
+
+def _watch_ks():
+    """Thread: the kernel-streaming recordings, every KS_SECONDS. A query on a synchronous handle waits as long as the
+    program's own I/O on it (a pipe being read), so each scan runs in a thread of its own: one that has not ended in
+    5 s is left waiting, and the program it was reading is not read again."""
+    global KS, _ks_error
+    while True:
+        result, now = [], {"pid": None}
+
+        def scan():
+            try:
+                result.append(_ks_scan(now))
+            except Exception:
+                result.append(traceback.format_exc())
+
+        thread = threading.Thread(target=scan, daemon=True)
+        thread.start()
+        thread.join(5)
+        if not result:
+            _ks_hung.add(now["pid"])  # shortcut: kept by pid, so a later process with that pid is not read; rare
+        elif isinstance(result[0], str):
+            _ks_error = result[0]
+        else:
+            KS, _ks_error = frozenset(result[0]), None
+        time.sleep(KS_SECONDS)
+
+
 _mic_names = {}  # endpoint id -> friendly name
 
 
@@ -641,7 +870,9 @@ def sessions():
     """{(kind, device name, pid)}: every capture stream, camera stream and screen capture running now."""
     if _screen_error:
         raise RuntimeError("screen capture watch: " + _screen_error)
-    out = set(CAMS) | SCREENS | {("screen", "Desktop Duplication", pid) for pid in _duplicators()}
+    if _ks_error:
+        raise RuntimeError("kernel streaming watch: " + _ks_error)
+    out = set(CAMS) | SCREENS | KS | {("screen", "Desktop Duplication", pid) for pid in _duplicators()}
     now = time.monotonic()
     out |= {("screen", "GDI", pid) for pid in gdi_readers(GDI_READS, now)}
     out |= {("screen", "GDI window copy", pid) for pid in gdi_readers(COPIES, now)}
