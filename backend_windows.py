@@ -32,8 +32,10 @@ Screen sharing, four ways:
   - GDI copies of a window's image (BitBlt or GetPixel from the window's DC, as OBS's window capture
     does with its BitBlt method), which Win32k does not log: the copying thread waits for the graphics
     kernel, which logs it (provider Microsoft-Windows-DxgKrnl, event 103 BlockThread) with the Reason
-    our own 1-pixel read of a cloaked window of ours logs at start. A program copying its own window
-    logs it too (Excel, now and then): like every screen read, it counts only once it keeps going.
+    our own 1-pixel read of a cloaked window of ours logs at start. The event does not say which window
+    was read, and programs redrawing their own windows log it too (SumatraPDF while it scrolls, Explorer,
+    Firefox): copies by a thread that owns a visible window are left out, since OBS copies from its
+    graphics thread, which owns none. Like every screen read, a copy counts only once it keeps going.
     Windows that have no GDI image (Chromium's, Electron's) copy black and log nothing.
     Reading those events takes an ETW session, which Windows allows
     to administrators and to members of the Performance Log Users group; for anyone else GDI
@@ -143,6 +145,8 @@ user32.GetDC.argtypes = user32.DestroyWindow.argtypes = [HANDLE]
 user32.CreateWindowExW.argtypes = [DWORD, LPCWSTR, LPCWSTR, DWORD, c_int, c_int, c_int, c_int, HANDLE, HANDLE, HANDLE,
                                    c_void_p]
 user32.ShowWindow.argtypes = [HANDLE, c_int]
+user32.IsWindowVisible.argtypes = [HANDLE]
+user32.EnumThreadWindows.argtypes = [DWORD, c_void_p, ctypes.c_ssize_t]
 dwmapi = ctypes.WinDLL("dwmapi")
 dwmapi.DwmSetWindowAttribute.argtypes = [HANDLE, DWORD, c_void_p, DWORD]
 dwmapi.DwmSetWindowAttribute.restype = LONG
@@ -468,7 +472,7 @@ GDI_SESSION, GDI_SECONDS = "on_air", 2  # a program is listed this long after it
 GDI_READS = {}  # pid -> time.monotonic() of its latest GDI read of the screen
 GDI_CODE = None  # the Type field a GDI read of the screen logs, learned from our own read
 WARNING = None  # why GDI reads are not seen, when they are not; the light logs it once
-COPIES = {}  # pid -> time.monotonic() of its latest GDI copy of a window's image
+COPIES = {}  # (pid, thread id) -> time.monotonic() of the thread's latest GDI copy of a window's image
 COPY_REASON = None  # the BlockThread Reason a GDI copy of a window logs, learned from our own read
 _copy = {"error": 0, "thread": None, "seen": [], "session": None}  # error: enabling DxgKrnl; thread, seen: learning
 _TYPE = PROPERTY("Type", 0xFFFFFFFF, 0)
@@ -480,8 +484,36 @@ def gdi_read(type_, code):
 
 
 def gdi_readers(reads, now):
-    """The pids that read the screen in the last GDI_SECONDS."""
-    return {pid for pid, at in list(reads.items()) if now - at < GDI_SECONDS}
+    """The keys of reads (pids, or (pid, thread id) pairs) seen in the last GDI_SECONDS."""
+    return {key for key, at in list(reads.items()) if now - at < GDI_SECONDS}
+
+
+@ctypes.WINFUNCTYPE(BOOL, HANDLE, ctypes.c_ssize_t)
+def _visible(hwnd, found):
+    """EnumThreadWindows' callback: note a visible window and stop."""
+    if user32.IsWindowVisible(hwnd):
+        BOOL.from_address(found).value = 1
+        return False
+    return True
+
+
+def _has_window(tid):
+    """Does thread tid own a visible top-level window (on this desktop)?"""
+    found = BOOL()
+    user32.EnumThreadWindows(tid, _visible, ctypes.addressof(found))
+    return bool(found.value)
+
+
+_owners = set()  # (pid, thread id) seen owning a visible window while its copies are listed
+
+
+def window_copiers(copies, now):
+    """The pids that copied a window in the last GDI_SECONDS from a thread owning no visible window: a thread with
+    one is a program redrawing its own windows (SumatraPDF while it scrolls), OBS copies from its graphics thread."""
+    recent = gdi_readers(copies, now)
+    _owners.intersection_update(recent)  # kept while listed: its window may close before its last copies leave
+    _owners.update(key for key in recent - _owners if _has_window(key[1]))
+    return {pid for pid, _ in recent - _owners}
 
 
 def _on_copy(record, pid):
@@ -492,7 +524,7 @@ def _on_copy(record, pid):
     reason = ULONG.from_address(data).value
     if pid != os.getpid():
         if reason == COPY_REASON:
-            COPIES[pid] = time.monotonic()
+            COPIES[pid, ULONG.from_address(record + 8).value] = time.monotonic()  # EventHeader.ThreadId
     elif ULONG.from_address(record + 8).value == _copy["thread"]:  # EventHeader.ThreadId: _learn_copy's read
         _copy["seen"].append((c_uint64.from_address(record + 16).value, reason))  # EventHeader.TimeStamp, FILETIME
 
@@ -1034,7 +1066,7 @@ def sessions():
     out |= _every("virtual_camera", _vcam_readers)
     now = time.monotonic()
     out |= {("screen", "GDI", pid) for pid in gdi_readers(GDI_READS, now)}
-    out |= {("screen", "GDI window copy", pid) for pid in gdi_readers(COPIES, now)}
+    out |= {("screen", "GDI window copy", pid) for pid in window_copiers(COPIES, now)}
     return out
 
 

@@ -1181,9 +1181,37 @@ def selftest():
         record(103, 4343, 1, 0x40)  # another Reason, or event 103 of another provider: not
         record(103, 4444, 1, 0x18, backend.WIN32K)
         record(103, os.getpid(), 7, 0x18)  # our own read while learning: its Reason and time stamp kept, not listed
-        assert backend.gdi_readers(backend.COPIES, time.monotonic()) == {4242} and backend._copy["seen"] == [(123, 0x18)]
+        assert backend.gdi_readers(backend.COPIES, time.monotonic()) == {(4242, 1)}
+        assert backend._copy["seen"] == [(123, 0x18)]
         backend.COPIES.clear(), backend._copy.update(thread=None, seen=[])
         backend.COPY_REASON = None  # start() learns it
+        import threading  # copies by a thread owning a visible window (cloaked: never on the screen) are not listed
+
+        def thread(made, done, window):
+            if window:
+                hwnd = backend.user32.CreateWindowExW(0x08000080, "STATIC", None, 0x80000000, 0, 0, 8, 8, None, None,
+                                                      None, None)
+                backend.dwmapi.DwmSetWindowAttribute(hwnd, 13, ctypes.byref(ctypes.c_int(1)), 4)  # DWMWA_CLOAK
+                backend.user32.ShowWindow(hwnd, 4)
+            made.set()
+            done.wait(10)
+            if window:
+                backend.user32.DestroyWindow(hwnd)
+        made, done = [threading.Event(), threading.Event()], threading.Event()
+        workers = [threading.Thread(target=thread, args=(m, done, w)) for m, w in zip(made, (True, False))]
+        try:
+            for w, m in zip(workers, made):
+                w.start()
+                assert m.wait(10)
+            now = time.monotonic()
+            copies = {(1, workers[0].native_id): now, (2, workers[1].native_id): now}
+            assert backend.window_copiers(copies, now) == {2}
+        finally:
+            done.set()
+            for w in workers:
+                w.join(10)
+        assert backend.window_copiers(copies, now + 1) == {2}  # its window closed, its last copies still listed
+        assert backend.window_copiers(copies, now + backend.GDI_SECONDS) == set() and not backend._owners
     first, mic, read = {}, ("microphone", "Mic", 1), ("screen", "GDI", 2)
     assert steady(first, {mic, read}, 10.0, 3) == {mic}  # a screen read counts only once it keeps going...
     assert steady(first, {mic, read}, 12.9, 3) == {mic}
